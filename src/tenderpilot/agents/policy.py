@@ -26,7 +26,11 @@ def options(s: State, goal: Goal) -> set[Action]:  # noqa: PLR0911
     if not s["target"] or (goal == Goal.SIMULATE and not s["simulate"]):
         return allowed
     if goal == Goal.EVALUATE:
-        return allowed | ({Action.FINISH} if Action.EVALUATE in done else {Action.EVALUATE})
+        return allowed | (
+            {Action.FINISH}
+            if Action.EVALUATE in done and not s.get("recheck")
+            else {Action.EVALUATE}
+        )
     return application_options(s, goal) | allowed
 
 
@@ -35,7 +39,7 @@ def application_options(s: State, goal: Goal) -> set[Action]:  # noqa: PLR0911
         return {Action.FINISH} if Action.MONITOR in s["completed"] else {Action.MONITOR}
     if s["approved"]:
         return {Action.SUBMIT}
-    if s["pending_approvals"]:
+    if s.get("reviewed") and goal == Goal.SIMULATE:
         return {Action.APPROVAL}
     if s["drafts"] and not s.get("ready"):
         return {Action.INPUT}
@@ -44,7 +48,7 @@ def application_options(s: State, goal: Goal) -> set[Action]:  # noqa: PLR0911
     allowed = set()
     if Action.DOCUMENTS not in s["completed"]:
         allowed.add(Action.DOCUMENTS)
-    if Action.EVALUATE not in s["completed"]:
+    if s.get("recheck") or Action.EVALUATE not in s["completed"]:
         return allowed | {Action.EVALUATE}
     result = s["assessments"][s["target"]]
     if result["fit"] == "unsuitable" or result["eligibility"] in {"closed", "ineligible"}:
@@ -121,7 +125,7 @@ def failure(s: State, kind: str, attempt: int = 1) -> dict[str, Any]:
     return {
         "task": "stop",
         "status": "blocked"
-        if kind in {"policy", "loop", "step_budget", "tool_budget"}
+        if kind in {"permission", "loop", "step_budget", "tool_budget"}
         else "failed",
         "errors": [{"kind": kind, "action": s["task"], "attempt": attempt}],
     }

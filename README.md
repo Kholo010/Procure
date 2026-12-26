@@ -3,7 +3,8 @@
 A Python 3.12 portfolio project for South African tender management. The current milestone
 includes a business profile editor, cited vector search and editable Word application packages.
 A separate LangGraph API supports local opportunity evaluation, draft preparation,
-human approval and simulation. The project will never submit a real tender.
+human approval, simulated submission and response follow-up. A separate worker monitors
+the simulated inbox. The project will never submit a real tender.
 
 ## Local setup
 
@@ -177,6 +178,127 @@ using `Limits` from tenderpilot.agents.contracts. The result contains version_id
 and missing for generated drafts. Call `tenderpilot.bootstrap.download_package(version_id)`
 with a UUID in the same configured workspace to get the exact archive. The scripted
 reasoning fixtures exercise these paths without an API key.
+
+### Human decisions and recovery
+
+Apply migrations through 007 with `uv run python -m tenderpilot.infrastructure.migrate`.
+Use a trusted host with a real authorisation callback. A prepared package pauses for
+review. Simulation also requires `allow_simulation=True` at start and a second,
+explicit submission decision. No network submission is possible.
+
+Render `state["__interrupt__"][0].value` for the human. Keep the interrupt, request
+ID and digest they actually saw. Pass their choice and authenticated identity back
+to the same business workflow. Never automatically approve a new prompt.
+
+```python
+from uuid import UUID
+from tenderpilot.agents.workflows import Reply
+
+
+def answer(api, displayed_interrupt, actor_id, choice, information_ids=()):
+    prompt = displayed_interrupt.value
+    reply = Reply(
+        interrupt_id=displayed_interrupt.id,
+        request_id=UUID(prompt["request_id"]),
+        digest=prompt["digest"],
+        decision=choice,
+        information_ids=information_ids,
+    )
+    return api.recover(UUID(prompt["workflow_id"]), actor=actor_id, reply=reply)
+```
+
+Only offer the displayed `available_decisions`. For `provide_information`, first
+save corrected records and supply their UUIDs. Use `revise` to regenerate after
+changes. Both repeat evidence checks. A `retry` after a tool failure resumes the
+original plan. A rejected or cancelled application stops. After restart call
+`api.recover(workflow_id)` without a reply to inspect the current state.
+
+### Failure demonstrations
+
+Import `Scenario` from `tenderpilot.agents.workflows`. Pass a tuple such as
+`scenarios=(Scenario.SOURCE_TIMEOUT,)` to `api.start` with fictional data.
+Scenarios are disabled by default and recorded per thread.
+
+| Scenario | How to exercise it |
+| --- | --- |
+| SOURCE_TIMEOUT | Find opportunities with open catalogue entries to see local fallback. |
+| EXTRACTION_FAILURE | Prepare an application to inject an unreadable evidence alert at evaluation. |
+| MISSING_COMPLIANCE | Prepare an application to pause for a missing document. The demo leaves real records unchanged. |
+| INVALID_OUTPUT | The first supervisor decision fails schema validation. Inspect the failure and retry. |
+| RESTART | Catch DemoRestartError after the first pause. Reopen the service and recover the workflow UUID in the exception's first argument. |
+| SUBMISSION_TIMEOUT | Approve a simulation to lose the acknowledgement after commit and reconcile the receipt. |
+| DUPLICATE_SUBMISSION | Approve a simulation to replay the operation with the same key. Only one receipt is stored. |
+
+See the [recovery diagrams](docs/ARCHITECTURE.md#interruption) and the
+[PostgreSQL crash test](tests/integration/test_workflow_recovery.py).
+
+## Simulated submissions and response monitoring
+
+Apply migration 007 and start the worker in its own terminal from the repository root.
+
+```sh
+uv run python -m tenderpilot.infrastructure.migrate
+uv run python -m tenderpilot.monitor
+```
+
+Each worker monitors the company identified by BUSINESS_ID. It checks immediately and
+then every 30 seconds by default. Set RESPONSE_POLL_SECONDS to change the interval.
+Stop it with Ctrl+C. Events and pending reviews survive a restart. Streamlit can be closed.
+
+### Demonstrate the lifecycle
+
+1. Discover suitable tenders with `api.start("Find suitable transport tenders")`.
+   Select a tender from the scoped shortlist. A potential fit may still need evidence.
+2. Start a separate thread with `api.start("Simulate an application", tender_id=target,
+   allow_simulation=True)`. Supply a UUID for target. Correct missing evidence and have
+   an authorised person review the draft and separately approve that exact submission.
+3. The service stores one SIM receipt for the approved version. Open **Notifications**
+   in Streamlit and expand **Inject a simulated response**. Select a receipt and a
+   sample notice, or enter fictional text.
+4. Click **Add to simulated inbox**. To process immediately without waiting for a scheduled
+   poll, run `uv run python -m tenderpilot.monitor --once`. Refresh notifications to see
+   the source, extracted actions, dates, recommendations and review status.
+5. The acknowledgement sample finishes automatically. Additional information requests,
+   shortlisting, clarification meetings, awards, unsuccessful outcomes and all custom
+   notices require local review. No review accepts terms, agrees to pricing or sends a reply.
+
+For a repeatable demonstration without credentials for an LLM or a preloaded business,
+use the disposable database block below and replace its pytest command with
+`RUN_DB_TESTS=1 uv run pytest -q --no-cov tests/integration/test_response_lifecycle.py`.
+This test exercises discovery through review using a fictional transport company,
+scripted test decisions, all six sample notices, duplicate delivery, worker recovery
+and the Streamlit injection control.
+
+### Custom notices and review
+
+Sample notices use deterministic templates. To classify free-form simulation messages
+with OpenAI, set RESPONSE_CHAT_MODEL and OPENAI_API_KEY in the worker environment.
+This sends the simulated message to OpenAI. Only use synthetic data. Without a configured
+model, custom notices go to manual review. The full message remains available alongside
+the extractive summary. Dates and deadlines are quoted as supplied by the source.
+
+For programmatic injection, call `SimulatedInbox(settings, business_id).inject(
+submission_id, message, event_id=event_id)` from `tenderpilot.infrastructure.inbox`.
+Use UUIDs. Reuse the same event ID for redelivery. Different content under that ID
+is rejected. Separate button clicks in the demo create distinct events.
+
+A trusted authenticated host can inspect and resume a follow-up using its event UUID.
+Only pass the interrupt ID shown to that reviewer for that event.
+
+```python
+from tenderpilot.monitor import follow_ups
+
+def inspect_notice(settings, business_id, event_id):
+    with follow_ups(settings, business_id) as worker:
+        return worker.process(event_id)
+
+def record_review(settings, business_id, event_id, actor_id, displayed_id, authorize):
+    with follow_ups(settings, business_id, authorize=authorize) as worker:
+        return worker.process(event_id, actor=actor_id, interrupt_id=displayed_id)
+```
+
+The host supplies DatabaseSettings and a membership check for the authenticated actor.
+The Streamlit demo has no login and cannot close reviews.
 
 ## Development
 

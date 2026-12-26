@@ -271,3 +271,30 @@ def test_documents_page(
     page.button(key=f"delete-{doc.id}").click().run()
     assert not page.exception
     assert not PgDocuments(db, transport.id).list_documents()
+
+
+def test_review_defaults_upgrade(
+    db: Connection,
+    transport: m.BusinessProfile,
+    tender: m.TenderOpportunity,
+    evidence_rows: list[m.CompanyRecord],
+) -> None:
+    repo = PostgresRepository(db, transport.id)
+    repo.add(transport)
+    repo.add(tender)
+    for row in evidence_rows:
+        repo.add(row)
+    assessment = evidence_rows[-1]
+    assert isinstance(assessment, m.EligibilityAssessment)
+    db.execute(
+        "UPDATE business_profiles SET payload=payload-'unverified_fields' WHERE id=%s",
+        (transport.id,),
+    )
+    db.execute(
+        "UPDATE eligibility_assessments SET payload=payload-'superseded' WHERE id=%s",
+        (assessment.id,),
+    )
+    db.execute("DELETE FROM schema_migrations WHERE name='006_review_defaults.sql'")
+    migrate(db)
+    assert repo.update(transport).version == 2
+    assert repo.update(assessment).version == 2

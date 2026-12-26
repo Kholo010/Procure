@@ -75,7 +75,8 @@ def test_postgres_package(
         settings, owner, reasoner, authorize=Mock(return_value=False), embeddings=embeddings
     ) as api:
         result = api.start("Prepare an application", tender_id=tender.id)
-    assert result["status"] == "completed"
+    assert result["task"] == "review"
+    assert result["status"] == "waiting"
     assert result["ready"]
     assert "wheelchair" not in str(result)
     key = UUID(result["version_id"])

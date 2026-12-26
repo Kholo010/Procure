@@ -1,24 +1,43 @@
 from collections.abc import Callable
 from contextlib import AbstractContextManager
-from typing import Any, Literal
+from enum import StrEnum
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.types import Command
 from langsmith import tracing_context
+from pydantic import Field
 
+from tenderpilot.agents import human
 from tenderpilot.agents.contracts import Limits, Reasoning, State
 from tenderpilot.agents.graph import Sessions, build_graph
 from tenderpilot.agents.operations import PolicyError, require
+from tenderpilot.agents.submission import TenderSubmissionService
 from tenderpilot.domain import models as m
 
 MAX_OBJECTIVE = 2000
 
 
+class Scenario(StrEnum):
+    SOURCE_TIMEOUT = "source_timeout"
+    EXTRACTION_FAILURE = "extraction_failure"
+    MISSING_COMPLIANCE = "missing_compliance"
+    INVALID_OUTPUT = "invalid_output"
+    RESTART = "restart"
+    SUBMISSION_TIMEOUT = "submission_timeout"
+    DUPLICATE_SUBMISSION = "duplicate_submission"
+
+
+class DemoRestartError(RuntimeError):
+    """The workflow ID is available in args[0] for recovery."""
+
+
 class Reply(m.Value):
     interrupt_id: m.Text
-    decision: Literal["approve", "reject", "retry", "cancel"]
+    decision: m.HumanDecision
+    information_ids: tuple[UUID, ...] = Field(default=(), max_length=30)
     request_id: UUID | None = None
     digest: str | None = None
 
@@ -33,10 +52,12 @@ class Workflows:
         *,
         lock: Callable[[UUID], AbstractContextManager[Any]],
         authorize: Callable[[UUID, UUID], bool],
+        source: Callable[[UUID], list[UUID]] | None = None,
+        submitter: TenderSubmissionService | None = None,
     ) -> None:
         self.owner = business_id
         self.sessions = sessions
-        self.graph = build_graph(sessions, brain, saver, authorize)
+        self.graph = build_graph(sessions, brain, saver, authorize, source, submitter=submitter)
         self.lock = lock
         self.authorize = authorize
 
@@ -46,7 +67,7 @@ class Workflows:
             "recursion_limit": 250,
         }
 
-    def start(
+    def start(  # noqa: PLR0913
         self,
         objective: str,
         *,
@@ -54,7 +75,9 @@ class Workflows:
         allow_simulation: bool = False,
         limits: Limits | None = None,
         workflow_id: UUID | None = None,
+        scenarios: tuple[Scenario, ...] = (),
     ) -> dict[str, Any]:
+        demos = [Scenario(item).value for item in scenarios]
         key = workflow_id or uuid4()
         target = str(tender_id) if tender_id else ""
         require(isinstance(allow_simulation, bool) and 0 < len(objective.strip()) <= MAX_OBJECTIVE)
@@ -81,6 +104,10 @@ class Workflows:
                 discovered=[target] if target else [],
                 simulate=allow_simulation,
                 limits=(limits or Limits()).model_dump(),
+                scenarios=demos,
+                reviewed="",
+                recheck=False,
+                blockers=[],
                 task="start",
                 goal="",
                 status="running",
@@ -104,7 +131,10 @@ class Workflows:
                 errors=[],
                 retries={},
             )
-            return self.graph.invoke(initial, self.config(key), durability="sync")
+            result = self.graph.invoke(initial, self.config(key), durability="sync")
+            if Scenario.RESTART in demos and result.get("__interrupt__"):
+                raise DemoRestartError(key)
+            return result
 
     def application_thread(self, application_id: UUID) -> UUID:
         with self.sessions() as repo:
@@ -126,7 +156,7 @@ class Workflows:
         config = self.config(workflow_id)
         with self.lock(workflow_id), tracing_context(enabled=False):
             snapshot = self.graph.get_state(config)
-            state = snapshot.values
+            state = cast("State", snapshot.values)
             require(
                 state
                 and state["business_id"] == str(self.owner)
@@ -136,19 +166,13 @@ class Workflows:
                 if snapshot.interrupts or not snapshot.next:
                     return {**state, "__interrupt__": snapshot.interrupts}
                 return self.graph.invoke(None, config, durability="sync")
-            require(actor and self.authorize(self.owner, actor))
+            require(state.get("prompt") and actor and self.authorize(self.owner, actor))
             require(
                 len(snapshot.interrupts) == 1 and snapshot.interrupts[0].id == reply.interrupt_id
             )
-            if state["task"] == "approval":
-                require(
-                    reply.decision in {"approve", "reject"}
-                    and reply.digest == state["digest"]
-                    and [str(reply.request_id)] == state["pending_approvals"]
-                )
-            else:
-                require(state["task"] == "input" and reply.decision in {"retry", "cancel"})
             response = {**reply.model_dump(mode="json"), "actor": str(actor)}
+            with self.sessions() as repo:
+                human.validate_reply(repo, state, response)
             return self.graph.invoke(
                 Command(resume={reply.interrupt_id: response}), config, durability="sync"
             )

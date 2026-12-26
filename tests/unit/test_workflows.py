@@ -21,7 +21,7 @@ from tenderpilot.agents.contracts import (
     SourceChoice,
 )
 from tenderpilot.agents.operations import PolicyError
-from tenderpilot.agents.workflows import Reply, Workflows
+from tenderpilot.agents.workflows import Reply, Scenario, Workflows
 from tenderpilot.application.documents import Citation
 from tenderpilot.domain import models as m
 
@@ -117,6 +117,26 @@ def test_parallel_and_direct(
     assert all(row.summary and row.duration_ms is not None for row in records.find(m.AgentEvent))
 
 
+def respond(
+    service: Workflows,
+    state: dict[str, Any],
+    decision: m.HumanDecision = "approve",
+    ids: tuple[UUID, ...] = (),
+) -> dict[str, Any]:
+    prompt = state["__interrupt__"][0]
+    return service.recover(
+        UUID(state["workflow_id"]),
+        actor=service.owner,
+        reply=Reply(
+            interrupt_id=prompt.id,
+            decision=decision,
+            request_id=UUID(prompt.value["request_id"]),
+            digest=prompt.value["digest"],
+            information_ids=ids,
+        ),
+    )
+
+
 def test_replan_after_input(
     service: Workflows,
     records: Records,
@@ -133,6 +153,8 @@ def test_replan_after_input(
         reply=Reply(interrupt_id=waiting["__interrupt__"][0].id, decision="retry"),
         actor=service.owner,
     )
+    assert result["task"] == "review"
+    result = respond(service, result)
     assert result["status"] == "completed"
     assert result["drafts"]
     assert not result["submissions"]
@@ -142,14 +164,16 @@ def test_replan_after_input(
 def test_retries(service: Workflows, reasoner: Mock, tender: m.TenderOpportunity) -> None:
     reasoner.evaluate.side_effect = [TimeoutError("private"), Evaluation(fit="suitable")]
     result = service.start("Evaluate tender", tender_id=tender.id)
-    assert result["status"] == "completed"
+    assert result["status"] == "waiting"
+    assert result["prompt"]["reason"] == "ambiguous_eligibility"
     assert result["calls"] == 2
     assert max(result["retries"].values()) == 1
     assert "private" not in str(result)
     reasoner.evaluate.side_effect = TimeoutError
     failed = service.start("Evaluate tender", tender_id=tender.id, limits=Limits(retries=1))
     assert failed["calls"] == 2
-    assert failed["status"] == "failed"
+    assert failed["status"] == "waiting"
+    assert failed["prompt"]["reason"] == "tool_failure"
     assert failed["errors"][-1]["kind"] == "transient"
 
 
@@ -190,6 +214,9 @@ def test_simulation(
     for row in evidence_rows:
         records.add(row)
     pending = service.start("Simulate an application", tender_id=tender.id, allow_simulation=True)
+    assert pending["task"] == "review"
+    assert not records.find(m.ApprovalRequest)
+    pending = respond(service, pending)
     assert pending["task"] == "approval"
     thread = service.application_thread(UUID(pending["drafts"][0]))
     assert service.recover(thread)["status"] == "waiting"
@@ -528,3 +555,194 @@ def test_archive_tamper_blocks_receipt(
     final = service.recover(UUID(draft["workflow_id"]), actor=service.owner, reply=reply)
     assert final["status"] == "blocked"
     assert not records.find(m.SubmissionRecord)
+
+
+def test_revision_invalidates_request(
+    service: Workflows,
+    records: Records,
+    tender: m.TenderOpportunity,
+    evidence_rows: list[m.CompanyRecord],
+) -> None:
+    for item in evidence_rows:
+        records.add(item)
+    review = service.start("Simulate", tender_id=tender.id, allow_simulation=True)
+    first = respond(service, review)
+    assert not records.find(m.SubmissionRecord)
+    second = respond(service, first, "revise")
+    assert second["task"] == "review"
+    assert second["version_id"] != first["version_id"]
+    assert second["drafts"] == first["drafts"]
+    assert not second["approved"]
+    with pytest.raises(PolicyError):
+        respond(service, first)
+    assert respond(service, second, "cancel")["status"] == "cancelled"
+    assert not records.find(m.SubmissionRecord)
+
+
+def test_conflict_and_information(
+    service: Workflows,
+    records: Records,
+    tender: m.TenderOpportunity,
+    evidence_rows: list[m.CompanyRecord],
+) -> None:
+    for item in evidence_rows:
+        records.add(item)
+    conflict = evidence_rows[-1].model_copy(
+        update={"id": uuid4(), "status": m.Eligibility.INELIGIBLE}
+    )
+    records.add(conflict)
+    state = service.start("Prepare", tender_id=tender.id)
+    prompt = state["prompt"]
+    assert "conflicting_sources" in prompt["reason"]
+    assert str(conflict.id) in prompt["supporting_evidence"]
+    assert prompt["tender_id"] == str(tender.id)
+    assert prompt["workflow_id"] == state["workflow_id"]
+    assert prompt["required_action"]
+    with pytest.raises(PolicyError):
+        respond(service, state)
+    with pytest.raises(PolicyError):
+        respond(service, state, "provide_information", (uuid4(),))
+    records.update(conflict.model_copy(update={"superseded": True}))
+    updated = respond(service, state, "provide_information", (conflict.id,))
+    assert updated["task"] == "review"
+    assert updated["prompt"]["application_version"] == 2
+    assert records.find(m.HumanRequest)[0].information_ids == (conflict.id,)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "reason"),
+    [
+        (Scenario.MISSING_COMPLIANCE, "missing_document"),
+        (Scenario.EXTRACTION_FAILURE, "extraction_failure"),
+        (Scenario.INVALID_OUTPUT, "tool_failure"),
+    ],
+)
+def test_failure_demo(
+    scenario: Scenario, reason: str, service: Workflows, tender: m.TenderOpportunity
+) -> None:
+    waiting = service.start("Prepare", tender_id=tender.id, scenarios=(scenario,))
+    assert waiting["prompt"]["reason"] == reason
+    again = respond(service, waiting, "retry")
+    assert again["prompt"]["reason"] == "ambiguous_eligibility"
+    assert respond(service, again, "cancel")["status"] == "cancelled"
+
+
+def test_catalogue_fallback(service: Workflows, tender: m.TenderOpportunity) -> None:
+    result = service.start("Find", scenarios=(Scenario.SOURCE_TIMEOUT,))
+    assert result["discovered"] == [str(tender.id)]
+    assert result["errors"][0]["fallback"] == "catalogue"
+
+
+def test_pricing(
+    service: Workflows,
+    records: Records,
+    tender: m.TenderOpportunity,
+    evidence_rows: list[m.CompanyRecord],
+) -> None:
+    for row in evidence_rows:
+        if isinstance(row, m.TenderRequirement):
+            records.add(row.model_copy(update={"required_attachments": (m.Category.PRICING,)}))
+        else:
+            records.add(row)
+    result = service.start("Prepare", tender_id=tender.id)
+    assert "missing_pricing" in result["prompt"]["reason"]
+    assert "approve" not in result["prompt"]["available_decisions"]
+
+
+def test_uncertain_before_commit(
+    service: Workflows,
+    records: Records,
+    tender: m.TenderOpportunity,
+    evidence_rows: list[m.CompanyRecord],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for row in evidence_rows:
+        records.add(row)
+    state = respond(service, service.start("Simulate", tender_id=tender.id, allow_simulation=True))
+    with monkeypatch.context() as patch:
+        simulate = Mock(side_effect=TimeoutError)
+        patch.setattr("tenderpilot.agents.operations.simulate", simulate)
+        waiting = respond(service, state)
+        simulate.assert_called_once()
+    assert waiting["task"] == "failure"
+    assert [op.status for op in records.find(m.SubmissionOperation)] == ["uncertain"]
+    assert not records.find(m.SubmissionRecord)
+    result = respond(service, waiting, "retry")
+    assert result["status"] == "completed"
+    assert [op.status for op in records.find(m.SubmissionOperation)] == ["confirmed"]
+    assert len(records.find(m.SubmissionRecord)) == 1
+
+
+def test_unverified_profile(
+    service: Workflows,
+    records: Records,
+    transport: m.BusinessProfile,
+    tender: m.TenderOpportunity,
+    evidence_rows: list[m.CompanyRecord],
+) -> None:
+    for row in evidence_rows:
+        records.add(row)
+    records.update(transport.model_copy(update={"unverified_fields": ("registration_number",)}))
+    state = service.start("Prepare", tender_id=tender.id)
+    assert state["prompt"]["reason"] == "unverified_information"
+    assert not state["drafts"]
+    records.update(transport)
+    assert respond(service, state, "provide_information", (transport.id,))["task"] == "review"
+
+
+@pytest.mark.parametrize("changed", ["version", "deadline", "evidence", "report"])
+def test_change_after_approval(  # noqa: PLR0913, PLR0917
+    changed: str,
+    service: Workflows,
+    records: Records,
+    tender: m.TenderOpportunity,
+    evidence_rows: list[m.CompanyRecord],
+    reasoner: Mock,
+) -> None:
+    for row in evidence_rows:
+        records.add(row)
+    pending = respond(
+        service, service.start("Simulate", tender_id=tender.id, allow_simulation=True)
+    )
+    original = reasoner.decide.side_effect
+
+    def change(context: dict[str, Any]) -> Route:
+        app = records.find(m.TenderApplication)[0]
+        if changed == "version":
+            records.update(app.model_copy(update={"version": app.version + 1}))
+        elif changed == "deadline":
+            records.update(tender.model_copy(update={"closes_at": m.now()}))
+        elif changed == "evidence":
+            records.update(
+                evidence_rows[1].model_copy(update={"status": m.DocumentStatus.REJECTED})
+            )
+        else:
+            version = records.find(m.ApplicationVersion)[0]
+            records.update(version.model_copy(update={"report": ()}))
+        return original(context)
+
+    reasoner.decide.side_effect = change
+    result = respond(service, pending)
+    assert result["status"] == "blocked"
+    assert not result["approved"]
+    assert not records.find(m.SubmissionRecord)
+    assert records.find(m.SubmissionOperation)[0].status == "blocked"
+
+
+def test_independent_threads(
+    service: Workflows,
+    records: Records,
+    tender: m.TenderOpportunity,
+    evidence_rows: list[m.CompanyRecord],
+) -> None:
+    for row in evidence_rows:
+        records.add(row)
+    first, second = [
+        service.start("Simulate", tender_id=tender.id, allow_simulation=True) for _ in range(2)
+    ]
+    with pytest.raises(PolicyError):
+        respond(service, {**first, "workflow_id": second["workflow_id"]})
+    assert respond(service, first, "reject")["status"] == "cancelled"
+    assert service.resume_application(UUID(second["drafts"][0]))["prompt"] == second["prompt"]
+    assert respond(service, respond(service, second))["status"] == "completed"
+    assert [str(r.application_id) for r in records.find(m.SubmissionRecord)] == second["drafts"]

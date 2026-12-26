@@ -121,7 +121,12 @@ def pdf_pages(raw: bytes, ocr: OCR | None) -> tuple[list[str], bool]:
         if pdf.needs_pass or not 0 < pdf.page_count <= MAX_PAGES:
             raise InvalidFileError
         for page in pdf:
-            text = page.get_text().strip()
+            try:
+                text = page.get_text().strip()
+            except (RuntimeError, ValueError):
+                if not ocr:
+                    raise
+                text = ""
             if not text and ocr:
                 if page.rect.get_area() * 4 > MAX_PIXELS:
                     raise InvalidFileError

@@ -46,13 +46,14 @@ class PreparationRepository(PostgresRepository):
 
 
 @contextmanager
-def postgres_workflows(
+def postgres_workflows(  # noqa: PLR0913
     settings: DatabaseSettings,
     business_id: UUID,
     brain: Reasoning,
     *,
     authorize: Callable[[UUID, UUID], bool],
     embeddings: Embeddings | None = None,
+    source: Callable[[UUID], list[UUID]] | None = None,
 ) -> Generator[Workflows]:
     @contextmanager
     def session() -> Generator[WorkflowRecords]:
@@ -62,15 +63,24 @@ def postgres_workflows(
             repo.embeddings = embeddings
             yield repo
 
-    @contextmanager
-    def lock(key: UUID) -> Generator[None]:
-        with connect(settings) as connection:
-            connection.autocommit = True
-            row = connection.execute(
-                "SELECT pg_try_advisory_lock(hashtextextended(%s,0))", (f"{business_id}:{key}",)
-            ).fetchone()
-            require(row and row[0])
-            yield
-
     with checkpointer(settings) as saver:
-        yield Workflows(business_id, session, brain, saver, lock=lock, authorize=authorize)
+        yield Workflows(
+            business_id,
+            session,
+            brain,
+            saver,
+            lock=lambda key: thread_lock(settings, business_id, key),
+            authorize=authorize,
+            source=source,
+        )
+
+
+@contextmanager
+def thread_lock(settings: DatabaseSettings, business_id: UUID, key: UUID) -> Generator[None]:
+    with connect(settings) as connection:
+        connection.autocommit = True
+        row = connection.execute(
+            "SELECT pg_try_advisory_lock(hashtextextended(%s,0))", (f"{business_id}:{key}",)
+        ).fetchone()
+        require(row and row[0])
+        yield
