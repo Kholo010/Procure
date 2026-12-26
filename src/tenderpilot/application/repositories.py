@@ -1,0 +1,26 @@
+from typing import Protocol
+from uuid import UUID
+
+from tenderpilot.application.documents import Citation
+from tenderpilot.domain.models import BusinessProfile, CompanyRecord
+
+
+class WriteConflictError(Exception):
+    """The record already exists, was changed, or is no longer available."""
+
+
+class Repository(Protocol):
+    def get[T: BusinessProfile | CompanyRecord](
+        self, model: type[T], record_id: UUID
+    ) -> T | None: ...
+    def add(self, record: BusinessProfile | CompanyRecord) -> None: ...
+    def update[T: BusinessProfile | CompanyRecord](self, record: T) -> T: ...
+
+
+class WorkflowRecords(Repository, Protocol):
+    def find[T: CompanyRecord](self, model: type[T], **match: str) -> list[T]: ...
+
+    def retrieve(self, query: str, document_ids: set[UUID]) -> list[Citation]: ...
+    def original(self, document_id: UUID) -> bytes: ...
+    def save_archive(self, version_id: UUID, content: bytes) -> None: ...
+    def archive(self, version_id: UUID) -> bytes: ...

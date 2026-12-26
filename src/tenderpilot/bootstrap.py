@@ -1,0 +1,145 @@
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from functools import partial
+from hashlib import sha256
+from uuid import UUID
+
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+from psycopg import Error
+from pydantic import Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from tenderpilot.agents.contracts import ChatReasoning, Limits
+from tenderpilot.agents.workflows import Workflows
+from tenderpilot.application.documents import IndexUnavailableError, Library, PipelineOptions
+from tenderpilot.application.repositories import Repository
+from tenderpilot.domain.models import ApplicationVersion, TenderOpportunity
+from tenderpilot.infrastructure.database import DatabaseSettings, connect
+from tenderpilot.infrastructure.document_store import PgDocuments
+from tenderpilot.infrastructure.extraction import extract, tesseract, validate
+from tenderpilot.infrastructure.repositories import PostgresRepository
+from tenderpilot.infrastructure.workflows import postgres_workflows
+
+
+class Workspace(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
+    business_id: UUID
+
+
+class StorageUnavailableError(Exception):
+    pass
+
+
+@contextmanager
+def repository(business_id: UUID) -> Generator[Repository]:
+    try:
+        with connect(DatabaseSettings()) as connection:
+            yield PostgresRepository(connection, business_id)
+    except Error:
+        raise StorageUnavailableError from None
+
+
+class DocumentSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
+    openai_api_key: SecretStr | None = None
+    enable_embeddings: bool = False
+    enable_ocr: bool = False
+    documents: PipelineOptions = PipelineOptions()
+
+
+def embedding_provider(settings: DocumentSettings) -> OpenAIEmbeddings | None:
+    embeddings = None
+    if settings.enable_embeddings:
+        if not settings.openai_api_key or not settings.openai_api_key.get_secret_value():
+            raise IndexUnavailableError
+        embeddings = OpenAIEmbeddings(
+            model="text-embedding-3-small",
+            api_key=settings.openai_api_key,
+            check_embedding_ctx_length=False,
+            max_retries=2,
+            timeout=30,
+            chunk_size=32,
+        )
+    return embeddings
+
+
+@contextmanager
+def document_library() -> Generator[Library]:
+    settings = DocumentSettings()
+    business_id = Workspace().business_id
+    embeddings = embedding_provider(settings)
+    try:
+        with connect(DatabaseSettings()) as connection:
+            yield Library(
+                PgDocuments(connection, business_id),
+                settings.documents,
+                validate,
+                partial(extract, ocr=tesseract if settings.enable_ocr else None),
+                embeddings,
+            )
+    except Error:
+        raise StorageUnavailableError from None
+
+
+@contextmanager
+def orchestration(model: str, authorize: Callable[[UUID, UUID], bool]) -> Generator[Workflows]:
+    key = DocumentSettings().openai_api_key
+    if not key or not key.get_secret_value():
+        raise StorageUnavailableError
+    chat = ChatOpenAI(model=model, api_key=key, max_retries=0, timeout=45)
+    with postgres_workflows(
+        DatabaseSettings(),
+        Workspace().business_id,
+        ChatReasoning(chat),
+        authorize=authorize,
+        embeddings=embedding_provider(DocumentSettings()),
+    ) as service:
+        yield service
+
+
+class DraftSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
+    tenderpilot_chat_model: str = ""
+    max_draft_revisions: int = Field(default=2, ge=0, le=5)
+
+
+@contextmanager
+def package_records() -> Generator[PostgresRepository]:
+    try:
+        with connect(DatabaseSettings()) as connection:
+            yield PostgresRepository(connection, Workspace().business_id)
+    except Error:
+        raise StorageUnavailableError from None
+
+
+def draft_catalogue() -> tuple[list[TenderOpportunity], list[ApplicationVersion]]:
+    with package_records() as repo:
+        return repo.find(TenderOpportunity), sorted(
+            repo.find(ApplicationVersion), key=lambda v: v.created_at, reverse=True
+        )
+
+
+def download_package(version_id: UUID) -> bytes:
+    with package_records() as repo:
+        version = repo.get(ApplicationVersion, version_id)
+        if not version:
+            raise LookupError
+        content = repo.archive(version_id)
+        if sha256(content).hexdigest() != version.archive_digest:
+            raise StorageUnavailableError
+        return content
+
+
+def prepare_draft(tender_id: UUID) -> str:
+    settings = DraftSettings()
+    if not settings.tenderpilot_chat_model:
+        raise StorageUnavailableError
+    with orchestration(
+        settings.tenderpilot_chat_model, authorize=lambda _owner, _actor: False
+    ) as api:
+        result = api.start(
+            "Prepare an editable draft application for this tender. Do not simulate.",
+            tender_id=tender_id,
+            limits=Limits(revisions=settings.max_draft_revisions),
+        )
+        return result["status"]
