@@ -106,6 +106,7 @@ class TenderPreferences(Value):
 
 
 class BusinessProfile(Record):
+    unverified_fields: tuple[Text, ...] = ()
     registered_name: Text
     trading_name: Text | None = None
     registration_number: Text
@@ -245,6 +246,7 @@ class Eligibility(StrEnum):
 
 
 class EligibilityAssessment(CompanyRecord):
+    superseded: bool = False
     requirement_id: UUID
     document_id: UUID | None = None
     evidence_locator: Text | None = None
@@ -271,6 +273,7 @@ class ApplicationStatus(StrEnum):
 
 
 class ValidationItem(Value):
+    blockers: tuple[Text, ...] = ()
     requirement_id: UUID | None
     requirement: Text
     classification: Literal["mandatory", "optional", "unknown"]
@@ -310,7 +313,41 @@ class Decision(StrEnum):
     REJECTED = "rejected"
 
 
+type HumanDecision = Literal[
+    "approve", "reject", "revise", "provide_information", "retry", "cancel"
+]
+
+
+class ReviewContext(Value):
+    workflow_id: UUID
+    tender_id: UUID | None
+    reason: Text
+    required_action: Text
+    supporting_evidence: tuple[UUID, ...]
+    available_decisions: tuple[HumanDecision, ...]
+    application_version: NonNegativeInt
+    version_id: UUID | None
+    application_revision: NonNegativeInt
+    digest: str
+
+
+class HumanRequest(CompanyRecord):
+    context: ReviewContext
+    decision: HumanDecision | None = None
+    actor: UUID | None = None
+    information_ids: tuple[UUID, ...] = ()
+
+
+class SubmissionOperation(CompanyRecord):
+    application_id: UUID
+    version_id: UUID
+    approval_id: UUID
+    digest: Text
+    status: Literal["started", "uncertain", "confirmed", "blocked"] = "started"
+
+
 class ApprovalRequest(CompanyRecord):
+    context: ReviewContext | None = None
     application_id: UUID
     package_version: PositiveInt
     package_digest: Text
@@ -376,9 +413,17 @@ class SubmissionRecord(CompanyRecord):
     package_version: PositiveInt
     package_digest: Text
     simulated_receipt: Text
+    status: Literal["simulated"] = "simulated"
+
+    @property
+    def submitted_at(self) -> AwareDatetime:
+        return self.created_at
 
 
 class ResponseStatus(StrEnum):
+    ADDITIONAL_INFORMATION = "additional_information"
+    SHORTLISTED = "shortlisted"
+    AMBIGUOUS = "ambiguous"
     RECEIVED = "received"
     CLARIFICATION = "clarification"
     UNSUCCESSFUL = "unsuccessful"
@@ -389,3 +434,25 @@ class TenderResponse(CompanyRecord):
     submission_id: UUID
     status: ResponseStatus
     next_steps: tuple[Text, ...] = ()
+
+    event_id: UUID | None = None
+    application_id: UUID | None = None
+    workflow_id: UUID | None = None
+    follow_up_id: UUID | None = None
+    summary: str = ""
+    dates: tuple[Text, ...] = ()
+    deadlines: tuple[Text, ...] = ()
+    requested_actions: tuple[Text, ...] = ()
+    review_required: bool = False
+
+
+class InboxEvent(CompanyRecord):
+    submission_id: UUID
+    message: str = Field(min_length=1, max_length=4000, repr=False)
+    processed_at: AwareDatetime | None = None
+
+
+class Notification(CompanyRecord):
+    response_id: UUID
+    reviewed_by: UUID | None = None
+    reviewed_at: AwareDatetime | None = None

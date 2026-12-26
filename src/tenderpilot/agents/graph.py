@@ -1,5 +1,4 @@
 from collections.abc import Callable
-from contextlib import AbstractContextManager
 from time import perf_counter
 from typing import Any, Literal, cast
 from uuid import UUID
@@ -9,21 +8,36 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.runtime import Runtime
 from langgraph.types import Command, RetryPolicy, Send, interrupt
-from openai import APIConnectionError, RateLimitError
+from openai import (
+    APIConnectionError,
+    AuthenticationError,
+    InternalServerError,
+    PermissionDeniedError,
+    RateLimitError,
+)
 from psycopg import OperationalError
 from pydantic import ValidationError
 
+from tenderpilot.agents import human, optimizer, submission
 from tenderpilot.agents import operations as ops
-from tenderpilot.agents import optimizer
 from tenderpilot.agents.contracts import Action, Reasoning, Results, Route, State
 from tenderpilot.agents.policy import failure, permitted, route
 from tenderpilot.application.repositories import WorkflowRecords, WriteConflictError
 from tenderpilot.domain import models as m
 
 type Authorize = Callable[[UUID, UUID], bool]
-type Sessions = Callable[[], AbstractContextManager[WorkflowRecords]]
-TRANSIENT = (TimeoutError, ConnectionError, OperationalError, APIConnectionError, RateLimitError)
-POLICY = RetryPolicy(max_attempts=5, initial_interval=0.05, retry_on=TRANSIENT)
+type Sessions = submission.Sessions
+TRANSIENT = (
+    TimeoutError,
+    ConnectionError,
+    OperationalError,
+    APIConnectionError,
+    RateLimitError,
+    InternalServerError,
+)
+POLICY = RetryPolicy(
+    max_attempts=5, initial_interval=0.05, backoff_factor=2.0, max_interval=2.0, retry_on=TRANSIENT
+)
 TOOLS = {
     "discover": "open_opportunities",
     "documents": "missing_categories",
@@ -78,11 +92,15 @@ def audit(  # noqa: PLR0913, PLR0917
 def classify(exc: Exception) -> str:
     if isinstance(exc, TRANSIENT):
         return "transient"
-    if isinstance(exc, (ops.PolicyError, PermissionError, WriteConflictError)):
-        return "policy"
+    if isinstance(
+        exc, (ops.PolicyError, PermissionError, AuthenticationError, PermissionDeniedError)
+    ):
+        return "permission"
+    if isinstance(exc, WriteConflictError):
+        return "human_action_required"
     if isinstance(exc, (ValidationError, ValueError, KeyError)):
-        return "invalid_output"
-    return "internal"
+        return "validation"
+    return "permanent"
 
 
 def attempt_number(runtime: Runtime) -> int:
@@ -99,7 +117,16 @@ def diagnostics(action: str, key: str, attempt: int) -> dict[str, Any]:
 
 
 class Nodes:
-    def __init__(self, sessions: Sessions, brain: Reasoning, authorize: Authorize) -> None:
+    def __init__(
+        self,
+        sessions: Sessions,
+        brain: Reasoning,
+        authorize: Authorize,
+        source: Callable[[UUID], list[UUID]] | None,
+        submitter: submission.TenderSubmissionService,
+    ) -> None:
+        self.submission = submitter
+        self.source = source
         self.sessions = sessions
         self.brain = brain
         self.authorize = authorize
@@ -140,7 +167,8 @@ class Nodes:
                     )
                 }
                 context["allowed"] = permitted(state)
-                decision = Route.model_validate(self.brain.decide(context))
+                invalid = "invalid_output" in state["scenarios"] and not state["steps"]
+                decision = Route.model_validate({} if invalid else self.brain.decide(context))
                 result = route(state, decision)
                 summary = (
                     decision.summary if not result.get("errors") else "Execution bound reached"
@@ -149,6 +177,8 @@ class Nodes:
                 if isinstance(exc, TRANSIENT) and attempt <= state["limits"]["retries"]:
                     raise
                 result = failure(state, classify(exc), attempt)
+                if result["status"] == "failed":
+                    result.update(status="waiting", task="failure")
                 summary = "Supervisor decision rejected"
         meta = diagnostics("supervisor", f"{state['steps']}:supervisor", attempt)
         result["errors"] = meta["errors"] + result.get("errors", [])
@@ -163,15 +193,34 @@ class Nodes:
     def execute(self, repo: WorkflowRecords, state: State) -> dict[str, Any]:
         match state["task"]:
             case Action.DISCOVER:
-                return {"discovered": ops.discover(repo)}
+                catalogue = ops.discover(repo)
+                try:
+                    if "source_timeout" in state["scenarios"]:
+                        raise TimeoutError
+                    if self.source:
+                        ids = set(map(str, self.source(UUID(state["business_id"]))))
+                        catalogue = [item for item in catalogue if item in ids]
+                except TRANSIENT:
+                    if not catalogue:
+                        raise
+                    return {
+                        "discovered": catalogue,
+                        "errors": [
+                            {
+                                "kind": "transient",
+                                "action": "discover",
+                                "attempt": 1,
+                                "fallback": "catalogue",
+                            }
+                        ],
+                    }
+                return {"discovered": catalogue}
             case Action.DOCUMENTS:
                 return {"missing": ops.inventory(repo, state["categories"])}
             case Action.EVALUATE:
                 return {"assessments": {state["candidate"]: ops.evaluate(repo, state, self.brain)}}
             case Action.PREPARE:
                 return optimizer.prepare(repo, state, self.brain)
-            case Action.SUBMIT:
-                return ops.simulate(repo, state, self.authorize)
             case Action.MONITOR:
                 return ops.monitor(repo, state)
             case _:
@@ -184,8 +233,16 @@ class Nodes:
         meta = diagnostics(action, key, attempt)
         start = perf_counter()
         try:
+            submitted = None
+            if action == Action.SUBMIT:
+                submitted = self.submission.submit(state)
+                if "duplicate_submission" in state["scenarios"]:
+                    ops.require(
+                        self.submission.submit(state)["submissions"] == submitted["submissions"]
+                    )
             with self.sessions() as repo:
-                update = self.execute(repo, state)
+                update = submitted or self.execute(repo, state)
+                meta["errors"].extend(update.pop("errors", []))
                 if action == Action.PREPARE and not update["ready"]:
                     execution_status(repo, state, m.ExecutionStatus.INTERRUPTED)
                     audit(repo, state, "input", "Unresolved mandatory checks", "waiting", start)
@@ -193,7 +250,11 @@ class Nodes:
                     repo, state, action, "Operation completed", "ok", start, attempt, TOOLS[action]
                 )
         except Exception as exc:
-            if isinstance(exc, TRANSIENT) and attempt <= state["retry_limit"]:
+            if (
+                action != Action.SUBMIT
+                and isinstance(exc, TRANSIENT)
+                and attempt <= state["retry_limit"]
+            ):
                 raise
             kind = classify(exc)
             with self.sessions() as repo:
@@ -204,40 +265,44 @@ class Nodes:
             return {**meta, "calls": attempt, "tool_results": {key: kind}}
         return {**update, **meta, "calls": attempt, "tool_results": {key: "ok"}}
 
-    def pause(self, state: State) -> Command[Literal["supervisor", "terminal"]]:
-        result: dict[str, Any]
-        reply = interrupt(
-            {
-                "workflow_id": state["workflow_id"],
-                "task": state["task"],
-                "missing": state["missing"],
-                "drafts": state["drafts"],
-                "version_id": state.get("version_id"),
-                "requests": state["pending_approvals"],
-                "digest": state["digest"],
-            }
-        )
+    def escalate(self, state: State) -> dict[str, Any]:
         start = perf_counter()
         with self.sessions() as repo:
-            if state["task"] == Action.APPROVAL:
-                result = ops.decision(repo, state, reply)
-            elif reply["decision"] == "cancel":
-                result = {"status": "cancelled"}
-            else:
+            result = human.issue(repo, state)
+            execution_status(repo, state, m.ExecutionStatus.INTERRUPTED)
+            audit(repo, state, state["task"], result["prompt"]["reason"], "waiting", start)
+        if state["task"] == "input":
+            result["errors"] = [{"kind": "human_action_required", "action": "input", "attempt": 1}]
+        return result
+
+    def pause(self, state: State) -> Command[Literal["supervisor", "terminal"]]:
+        result: dict[str, Any]
+        reply = interrupt(state["prompt"])
+        start = perf_counter()
+        with self.sessions() as repo:
+            try:
+                ops.require(self.authorize(UUID(state["business_id"]), UUID(reply["actor"])))
+                result = human.respond(repo, state, reply)
+            except (ops.PolicyError, LookupError):
                 result = {
-                    "status": "running",
-                    "completed": [
-                        item
-                        for item in state["completed"]
-                        if item not in {Action.EVALUATE, Action.DOCUMENTS}
-                    ],
-                    "missing": [],
-                    "selected": [],
-                    "drafts": [],
-                    "ready": False,
+                    "status": "blocked",
+                    "approved": "",
+                    "pending_approvals": [],
+                    "reviewed": "",
+                    "prompt": {},
+                    "errors": [{"kind": "permission", "action": state["task"], "attempt": 1}],
                 }
             execution_status(repo, state, m.ExecutionStatus.RUNNING)
-            audit(repo, state, "resume", "Human response recorded", result["status"], start)
+            audit(
+                repo,
+                state,
+                "resume",
+                "Response denied"
+                if result["status"] == "blocked"
+                else f"Human decision {reply['decision']}",
+                result["status"],
+                start,
+            )
         return Command[Literal["supervisor", "terminal"]](
             update=result, goto="supervisor" if result["status"] == "running" else "terminal"
         )
@@ -277,7 +342,7 @@ def dispatch(state: State) -> str | list[Send]:
     if state["status"] in {"failed", "blocked", "completed"}:
         return "terminal"
     if state["status"] == "waiting":
-        return "human"
+        return "escalate"
     if state["task"] == Action.EVALUATE:
         return [
             Send(
@@ -299,11 +364,29 @@ def join(state: State) -> dict[str, Any]:
         if key.startswith(f"{state['steps']}:") and v != "ok"
     ]
     if failed:
-        return {"status": "blocked" if "policy" in failed else "failed"}
+        if "permission" in failed:
+            return {"status": "blocked", "approved": "", "reviewed": ""}
+        return {"status": "waiting", "task": "failure"}
     result: dict[str, Any] = {"completed": [*state["completed"], state["task"]]}
-    if state["task"] == Action.PREPARE and not state["ready"]:
-        result.update(status="waiting", task="input")
+    if state["task"] == Action.PREPARE:
+        result.update(status="waiting", task="review" if state["ready"] else "input")
     if state["task"] == Action.EVALUATE:
+        result["recheck"] = False
+        if state["goal"] == "evaluate":
+            assessment = state["assessments"][state["target"]]
+            if assessment["eligibility"] == "review" or assessment["fit"] == "uncertain":
+                result.update(status="waiting", task="input")
+        if state["goal"] in {"prepare", "simulate"} and state["completed"].count("evaluate") == 0:
+            blockers = [
+                reason
+                for demo, reason in [
+                    ("missing_compliance", "missing_document"),
+                    ("extraction_failure", "extraction_failure"),
+                ]
+                if demo in state["scenarios"]
+            ]
+            if blockers:
+                result.update(status="waiting", task="input", blockers=blockers)
         result["selected"] = [
             key
             for key in state["discovered"]
@@ -316,10 +399,22 @@ def join(state: State) -> dict[str, Any]:
     return result
 
 
-def build_graph(
-    sessions: Sessions, brain: Reasoning, saver: BaseCheckpointSaver, authorize: Authorize
+def build_graph(  # noqa: PLR0913
+    sessions: Sessions,
+    brain: Reasoning,
+    saver: BaseCheckpointSaver,
+    authorize: Authorize,
+    source: Callable[[UUID], list[UUID]] | None = None,
+    *,
+    submitter: submission.TenderSubmissionService | None = None,
 ) -> CompiledStateGraph:
-    nodes = Nodes(sessions, brain, authorize)
+    nodes = Nodes(
+        sessions,
+        brain,
+        authorize,
+        source,
+        submitter or submission.SimulatedTenderSubmissionService(sessions, authorize),
+    )
     # LangGraph's TypedDictLike protocol is not recognized by ty for total=False schemas.
     schema = cast("type[Any]", State)
     worker = StateGraph(schema, output_schema=cast("type[Any]", Results))
@@ -332,6 +427,8 @@ def build_graph(
     graph.add_node("supervisor", nodes.supervisor, retry_policy=POLICY)
     graph.add_node("evaluation", worker.compile())
     graph.add_node("join", join)
+    graph.add_node("escalate", nodes.escalate)
+    graph.add_edge("escalate", "human")
     graph.add_node("human", nodes.pause)
     graph.add_node("terminal", nodes.terminal)
     graph.add_edge(START, "supervisor")
@@ -339,11 +436,11 @@ def build_graph(
     graph.add_edge("evaluation", "join")
     for name in TOOLS:
         if name != "evaluate":
-            graph.add_node(name, nodes.work, retry_policy=POLICY)
+            graph.add_node(name, nodes.work, retry_policy=None if name == "submit" else POLICY)
             graph.add_edge(name, "join")
     graph.add_conditional_edges(
         "join",
-        lambda state: {"running": "supervisor", "waiting": "human"}.get(
+        lambda state: {"running": "supervisor", "waiting": "escalate"}.get(
             state["status"], "terminal"
         ),
     )

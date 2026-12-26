@@ -217,3 +217,11 @@ def test_ocr_command() -> None:
         run.return_value.stdout = b"Fictional"
         assert tesseract(image) == "Fictional"
         assert run.call_args.args[0] == ["/example/tesseract", "stdin", "stdout"]
+
+
+def test_failed_pdf_text_uses_ocr(fleet_pdf: bytes, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pymupdf.Page, "get_text", Mock(side_effect=RuntimeError))
+    pages, used = extract(fleet_pdf, "application/pdf", lambda _image: "Recovered page")
+    assert used
+    assert pages
+    assert all(text == "Recovered page" for text in pages)

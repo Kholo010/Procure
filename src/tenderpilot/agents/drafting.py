@@ -15,6 +15,7 @@ class Material:
     requirement: m.TenderRequirement
     sources: dict[str, str] = field(default_factory=dict)
     citations: dict[str, str] = field(default_factory=dict)
+    blockers: set[str] = field(default_factory=set)
     gaps: list[str] = field(default_factory=list)
     attachments: list[str] = field(default_factory=list)
 
@@ -31,6 +32,12 @@ class Material:
         )
         if not requested:
             return ()
+        if re.match(
+            r"(?:itemised |itemized |unit )?(?:pricing|prices?|rates?|quotation)\b",
+            requested[1],
+            re.IGNORECASE,
+        ):
+            return (m.Category.PRICING,)
         return tuple(
             category
             for category, pattern in RULES.items()
@@ -102,6 +109,9 @@ def add_document_sources(
             material.attachments.append(f"{doc.category.value} — {label} — {path}")
     for category in material.categories:
         if category not in available:
+            material.blockers.add(
+                "missing_pricing" if category == m.Category.PRICING else "missing_document"
+            )
             material.gaps.append(
                 f"Attach the verified document from the library ({category.value})"
             )
@@ -120,6 +130,7 @@ def add_signed(repo: WorkflowRecords, material: Material, files: dict[str, bytes
     if doc and usable(doc) and (path := add_attachment(repo, doc, files)):
         material.attachments.append(f"Verified signed form — {doc.name} — {path}")
     else:
+        material.blockers.add("missing_document")
         material.gaps.append("Obtain the verified signed form from the authorised signatory")
 
 
@@ -149,11 +160,13 @@ def collect(
         if key in facts.missing:
             item.gaps.append("Obtain a current eligibility assessment with verified evidence")
         if req.mandatory is None:
+            item.blockers.add("ambiguous_eligibility")
             item.gaps.append("Confirm mandatory status with the tender issuer")
         for name in req.required_fields:
             value = getattr(company, name, getattr(company.capability, name, None))
-            if value is None or value == ():
-                item.gaps.append(f"Complete {name} in the business profile")
+            if name in company.unverified_fields or value is None or value == ():
+                item.blockers.add("unverified_information")
+                item.gaps.append(f"Complete and verify {name} in the business profile")
             else:
                 item.sources[name] = f"{name.replace('_', ' ').title()}: " + (
                     ", ".join(value) if isinstance(value, tuple) else str(value)

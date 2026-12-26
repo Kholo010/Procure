@@ -13,10 +13,12 @@ from tenderpilot.agents.contracts import ChatReasoning, Limits
 from tenderpilot.agents.workflows import Workflows
 from tenderpilot.application.documents import IndexUnavailableError, Library, PipelineOptions
 from tenderpilot.application.repositories import Repository
+from tenderpilot.domain import models as m
 from tenderpilot.domain.models import ApplicationVersion, TenderOpportunity
 from tenderpilot.infrastructure.database import DatabaseSettings, connect
 from tenderpilot.infrastructure.document_store import PgDocuments
 from tenderpilot.infrastructure.extraction import extract, tesseract, validate
+from tenderpilot.infrastructure.inbox import SimulatedInbox
 from tenderpilot.infrastructure.repositories import PostgresRepository
 from tenderpilot.infrastructure.workflows import postgres_workflows
 
@@ -143,3 +145,31 @@ def prepare_draft(tender_id: UUID) -> str:
             limits=Limits(revisions=settings.max_draft_revisions),
         )
         return result["status"]
+
+
+def response_centre() -> tuple[
+    list[m.SubmissionRecord], list[tuple[m.Notification, m.TenderResponse, m.InboxEvent]]
+]:
+    with package_records() as repo:
+        receipts = sorted(
+            repo.find(m.SubmissionRecord), key=lambda row: row.created_at, reverse=True
+        )
+        notices = []
+        for notice in sorted(
+            repo.find(m.Notification), key=lambda row: row.created_at, reverse=True
+        ):
+            response = repo.get(m.TenderResponse, notice.response_id)
+            if response and response.event_id:
+                original = repo.get(m.InboxEvent, response.event_id)
+                if original:
+                    notices.append((notice, response, original))
+        return receipts, notices
+
+
+def inject_response(submission_id: UUID, message: str, event_id: UUID) -> UUID:
+    try:
+        return SimulatedInbox(DatabaseSettings(), Workspace().business_id).inject(
+            submission_id, message, event_id=event_id
+        )
+    except Error:
+        raise StorageUnavailableError from None

@@ -67,6 +67,16 @@ class Evidence(NamedTuple):
     disqualified: bool
 
 
+def active(repo: WorkflowRecords, key: str) -> list[m.EligibilityAssessment]:
+    return [
+        row for row in repo.find(m.EligibilityAssessment, requirement_id=key) if not row.superseded
+    ]
+
+
+def conflict(rows: list[m.EligibilityAssessment]) -> bool:
+    return {m.Eligibility.ELIGIBLE, m.Eligibility.INELIGIBLE} <= {r.status for r in rows}
+
+
 def evidence(repo: WorkflowRecords, target: str) -> Evidence:
     rows = repo.find(m.TenderOpportunity, id=target)
     require(rows)
@@ -80,7 +90,11 @@ def evidence(repo: WorkflowRecords, target: str) -> Evidence:
     for requirement in requirements:
         key = str(requirement.id)
 
-        assessments = repo.find(m.EligibilityAssessment, requirement_id=key)
+        assessments = active(repo, key)
+        if conflict(assessments):
+            if requirement.mandatory is not False:
+                missing.append(key)
+            continue
         latest = max(assessments, key=lambda item: item.updated_at, default=None)
         if latest and latest.status == m.Eligibility.INELIGIBLE and requirement.mandatory is True:
             disqualified = True
@@ -166,6 +180,12 @@ def source_digest(repo: WorkflowRecords, company: m.BusinessProfile, facts: Evid
 
 
 def validate_submission(repo: WorkflowRecords, state: State, app: m.TenderApplication) -> None:
+    require(
+        app.version == state["application_revision"]
+        and str(app.latest_version_id) == state["version_id"]
+        and app.package_version == state["application_version"]
+        and app.package_digest == state["digest"]
+    )
     if not app.latest_version_id:
         raise PolicyError
     version = repo.get(m.ApplicationVersion, app.latest_version_id)
@@ -177,8 +197,26 @@ def validate_submission(repo: WorkflowRecords, state: State, app: m.TenderApplic
     )
     facts = evidence(repo, state["target"])
     require(not facts.missing and not facts.disqualified and facts.tender.id == app.opportunity_id)
+    required = {r.id for r in facts.requirements if r.mandatory}
+    supported = {
+        item.requirement_id
+        for item in version.report
+        if item.classification == "mandatory" and item.status == "supported"
+    }
+    require(
+        required <= supported
+        and required <= set(app.manifest)
+        and all(
+            item.classification == "optional" or item.status == "supported"
+            for item in version.report
+        )
+    )
     require(facts.tender.status == m.OpportunityStatus.OPEN and facts.tender.closes_at > m.now())
-    require(source_digest(repo, profile(repo, state), facts) == version.source_digest)
+    company = profile(repo, state)
+    require(
+        not company.unverified_fields
+        and source_digest(repo, company, facts) == version.source_digest
+    )
 
 
 def decision(repo: WorkflowRecords, state: State, reply: dict[str, str]) -> dict[str, Any]:
@@ -190,7 +228,7 @@ def decision(repo: WorkflowRecords, state: State, reply: dict[str, str]) -> dict
         and request.package_digest == reply["digest"] == state["digest"]
     )
     accepted = reply["decision"] == "approve"
-    key = identifier(state, "decision")
+    key = identifier(state, f"decision:{state['version_id']}")
     previous = repo.get(m.ApprovalRequest, key)
     if not previous:
         repo.add(
@@ -220,23 +258,33 @@ def decision(repo: WorkflowRecords, state: State, reply: dict[str, str]) -> dict
     }
 
 
+def receipt_key(state: State) -> UUID:
+    return identifier(state, f"simulation:{state['version_id']}:{state['digest']}")
+
+
 def simulate(
     repo: WorkflowRecords, state: State, authorize: Callable[[UUID, UUID], bool]
 ) -> dict[str, Any]:
     require(state["simulate"] and state["goal"] == "simulate")
-    approval = repo.get(m.ApprovalRequest, identifier(state, "decision"))
+    approval = repo.get(m.ApprovalRequest, identifier(state, f"decision:{state['version_id']}"))
     app = repo.get(m.TenderApplication, identifier(state, "application"))
     if not approval or not app:
         raise PolicyError
     require(
-        approval.status == m.Decision.APPROVED
+        approval.context
+        and approval.context.reason == "submission_approval"
+        and approval.context.workflow_id == UUID(state["workflow_id"])
+        and approval.context.version_id == app.latest_version_id
+        and approval.context.application_revision == app.version
+        and state["reviewed"] == state["version_id"]
+        and approval.status == m.Decision.APPROVED
         and approval.decided_by
         and authorize(app.business_id, approval.decided_by)
         and str(approval.id) == state["approved"]
     )
     require(approval.application_id == app.id and app.package_version == approval.package_version)
     require(app.package_digest == approval.package_digest == state["digest"])
-    receipt_id = identifier(state, "simulation")
+    receipt_id = receipt_key(state)
     if not repo.get(m.SubmissionRecord, receipt_id):
         require(app.status == m.ApplicationStatus.AWAITING_APPROVAL)
         validate_submission(repo, state, app)
@@ -257,14 +305,10 @@ def simulate(
 
 def monitor(repo: WorkflowRecords, state: State) -> dict[str, Any]:
     rows = repo.find(m.TenderResponse, submission_id=state["submissions"][0])
-    advice = {
-        m.ResponseStatus.AWARDED: "Review award terms",
-        m.ResponseStatus.UNSUCCESSFUL: "Request feedback",
-        m.ResponseStatus.CLARIFICATION: "Review clarification request",
-        m.ResponseStatus.RECEIVED: "Await outcome",
-    }
     latest = max(rows, key=lambda r: r.created_at, default=None)
     return {
         "responses": [str(row.id) for row in rows],
-        "next_steps": [advice[latest.status] if latest else "Check for simulated responses later"],
+        "next_steps": list(latest.next_steps)
+        if latest and latest.next_steps
+        else ["Check simulated response notifications"],
     }

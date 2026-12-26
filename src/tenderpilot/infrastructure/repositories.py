@@ -15,10 +15,14 @@ TABLES: dict[type[m.Record], str] = {
     m.EligibilityAssessment: "eligibility_assessments",
     m.ApplicationVersion: "application_versions",
     m.TenderApplication: "tender_applications",
+    m.HumanRequest: "human_requests",
+    m.SubmissionOperation: "submission_operations",
     m.ApprovalRequest: "approval_requests",
     m.AgentExecution: "agent_executions",
     m.AgentEvent: "agent_events",
     m.SubmissionRecord: "submission_records",
+    m.InboxEvent: "response_inbox",
+    m.Notification: "notifications",
     m.TenderResponse: "tender_responses",
 }
 
@@ -80,6 +84,17 @@ class PostgresRepository:
             or current.created_at != record.created_at
         ):
             raise WriteConflictError
+        if (
+            isinstance(current, m.HumanRequest)
+            and isinstance(record, m.HumanRequest)
+            and (
+                current.decision
+                or current.context != record.context
+                or not record.actor
+                or record.decision not in current.context.available_decisions
+            )
+        ):
+            raise PermissionError
         updated = record.model_copy(update={"updated_at": m.now(), "version": record.version + 1})
         query = SQL("UPDATE {} SET payload=%s WHERE id=%s AND payload=%s").format(
             Identifier(TABLES[type(record)])

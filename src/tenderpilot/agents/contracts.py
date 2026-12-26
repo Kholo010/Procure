@@ -1,7 +1,7 @@
 import json
 import operator
 from enum import StrEnum
-from typing import Annotated, Any, Literal, Protocol, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, Protocol, TypedDict
 
 from langchain_core.language_models import BaseChatModel
 from pydantic import Field
@@ -167,6 +167,7 @@ class Assessment(TypedDict):
 
 
 class Failure(TypedDict):
+    fallback: NotRequired[str]
     action: str
     kind: str
     attempt: int
@@ -214,3 +215,10 @@ class State(Results, total=False):
     candidate: str
     batch: list[str]
     retry_limit: int
+    scenarios: list[str]
+    prompt: dict[str, Any]
+    reviewed: str
+    recheck: bool
+    application_revision: int
+    application_version: int
+    blockers: list[str]

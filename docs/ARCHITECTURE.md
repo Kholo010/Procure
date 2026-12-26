@@ -6,7 +6,7 @@ The Streamlit editor uses an application service and a company-scoped repository
 and opens a Psycopg connection on demand. Compose provisions PostgreSQL 17, pgvector and
 a non-superuser role with its own schema. The migration command initializes domain and LangGraph checkpoint tables.
 The Streamlit Applications page calls a Python service boundary. OpenAI reasoning and embedding
-calls require explicit configuration. No scheduler or external procurement connector runs.
+calls require explicit configuration. The optional APScheduler worker runs independently of Streamlit. No external procurement connector runs.
 
 | Location | Responsibility |
 | --- | --- |
@@ -40,8 +40,12 @@ requires later verification against evidence.
 | ApprovalRequest | One application, package version and digest |
 | AgentExecution | Workflow thread and optional application |
 | AgentEvent | One execution |
+| HumanRequest | Workflow, optional tender and version, reason, evidence IDs, permitted decisions and recorded actor |
+| SubmissionOperation | Deterministic operation ID, application, exact version, approved snapshot and reconciliation status |
 | SubmissionRecord | Approved request for the same application, version and digest |
-| TenderResponse | One simulated receipt |
+| InboxEvent | Unique simulation event UUID, scoped receipt, source notice and processing timestamp |
+| TenderResponse | One event, receipt, application, originating workflow and child follow-up |
+| Notification | One classified response and optional local review identity and timestamp |
 
 The application Repository protocol supports scoped reads, insertion and optimistic updates.
 The Psycopg adapter stores each aggregate in its own table as JSONB. PostgreSQL
@@ -171,7 +175,8 @@ flowchart TD
         W[Assess evidence and capability fit] --> L[Apply shortlist policy]
     end
     S -->|prepare| P[Draft and review subgraph]
-    S -->|input or approval| H[Human interrupt]
+    S -->|input, approval or decision failure| R[Persist human request]
+    R --> H[Human interrupt]
     H -->|Command retry or approved| S
     H -->|Command cancel or reject| T[Persist terminal status]
     S -->|submit| A[Check approval and record simulation]
@@ -180,11 +185,11 @@ flowchart TD
     C --> J
     E --> J
     P --> J
-    J -->|unresolved draft| H
+    J -->|draft review, missing information or tool failure| R
     A --> J
     M --> J
     J -->|success| S
-    J -->|failure| T
+    J -->|permission denied| T
     S -->|finish, stop or invalid route| T
     T --> End([END])
 ```
@@ -194,18 +199,18 @@ IDs, category selection and a short decision label. The first valid goal is fixe
 `policy.py` checks the plan vocabulary for that goal and validates the immediate action
 against the actual state. Only that action runs. The supervisor revisits the plan after
 each result. A model cannot set scope, grant simulation permission, choose a reviewer
-or import arbitrary tools. Invalid output stops execution.
+or import arbitrary tools. Invalid structured output pauses execution for investigation. An unauthorised route is blocked.
 
 | Objective | Available paths and constraints |
 | --- | --- |
 | Find suitable transport tenders | Search the local open catalogue. Evaluate a subset or the next batch. After a match, finish early or inspect remaining IDs. |
-| Evaluate a specific tender | Supply a scoped tender UUID. Skip discovery and return fit, eligibility and assessment references. |
+| Evaluate a specific tender | Supply a scoped tender UUID. Skip discovery. Pause for ambiguous fit or unresolved eligibility. |
 | Identify missing compliance documents | Compare requested categories to current uploads. An empty category selection checks the general inventory. Missing categories are advisory. |
 | Prepare an application | Check inventory first or evaluate first. Save each draft. Interrupt on mandatory gaps before approval. |
 | Simulate an application | Requires a target, explicit host opt-in and approved digest. Monitor the simulated receipt once. |
 | Resume an existing application | Resolve its stored thread with resume_application and continue the original objective. |
 
-Discovery searches existing TenderOpportunity rows only. The workflow uses typed
+Discovery restricts results to open TenderOpportunity rows in the current business catalogue. The workflow uses typed
 LangChain tools for open listings and category inventory. Inventory excludes expired,
 rejected, superseded and review-only records. A shortlist can include a potential fit
 pending evidence review. Confirmed mandatory ineligibility and closed tenders cannot
@@ -228,7 +233,7 @@ flowchart TD
     D -->|No| M{Mandatory checks clear?}
     M -->|No| H[Interrupt for human input]
     H -->|Authorised retry after corrections| R
-    M -->|Yes| S[Return to supervisor for review or approval]
+    M -->|Yes| S[Pause for application review]
 ```
 
 Preparation runs only for a selected, open tender with a suitable fit. An empty
@@ -292,14 +297,14 @@ stateDiagram-v2
     [*] --> running
     running --> running: revise plan or retry
     running --> waiting: evidence or approval needed
-    waiting --> running: authorized retry or approval
+    waiting --> running: authorised response
+    waiting --> blocked: approval no longer valid
     waiting --> cancelled: cancel or reject
     running --> blocked: policy denial, budget or loop
-    running --> failed: invalid output or exhausted retries
+    running --> waiting: invalid output or exhausted retries
     running --> completed: permitted finish
     completed --> [*]
     blocked --> [*]
-    failed --> [*]
     cancelled --> [*]
 ```
 
@@ -340,18 +345,213 @@ after a crash. There is no guarantee of exactly-once provider billing.
 - Call recover without a reply to continue unfinished work, inspect an interrupt or read
   a terminal result. It never grants approval. Resolve a draft through application_thread
   or resume_application. Use a new workflow for a changed objective.
-- An [interrupt](https://docs.langchain.com/oss/python/langgraph/interrupts) returns its
-  ID and evidence gaps or the current draft, request ID and digest. A trusted host must
-  authenticate the actor and implement the authorization callback. Use retry after
-  correcting records outside the graph, or cancel. A retry re-evaluates evidence.
-- Approval accepts only approve or reject with the exact interrupt ID, request ID and
-  digest. Command resumes the same thread. The decision is an immutable snapshot.
-  Simulation rechecks actor authority, open status, verified evidence, package version
-  and the archive and source digests described above. Changes block the effect. Rejection withdraws
-  the draft. There is no network submission adapter.
-- Monitoring reads existing simulated responses and recommends a next action. With no
-  response it recommends checking later. Polling and response generation are outside
-  this graph.
+- A trusted host authenticates the actor and supplies the authorisation callback. A
+  [LangGraph interrupt](https://docs.langchain.com/oss/python/langgraph/interrupts)
+  pauses the graph. Streamlit holds no authoritative workflow state.
+- The supervisor reads existing simulated responses once. The independent inbox worker handles subsequent events in child workflows.
+
+#### Interruption
+
+```mermaid
+sequenceDiagram
+    participant G as Supervisor or worker join
+    participant E as Escalation node
+    participant DB as PostgreSQL
+    participant H as Human node
+    participant U as Host
+    G->>E: Wait for evidence, review, approval or failure recovery
+    E->>DB: Save deterministic request and interruption event
+    DB-->>E: Commit or return existing request
+    E->>H: Checkpoint prompt and request ID
+    H->>DB: Persist interrupt and pending task
+    H-->>U: Interrupt ID, actions and evidence references
+```
+
+The escalation node commits before the interrupt node starts. Replaying the interrupt
+therefore creates no request. Migration 005 stores the context and eventual reply in
+human_requests. Migration 006 backfills profile and assessment defaults for optimistic updates. Each context contains workflow ID, tender ID, reason codes, required
+action, evidence UUIDs, available decisions, package number, version UUID, application
+row revision and archive digest. Before drafting, the package number is zero and the
+version UUID is null. A source failure before selecting a tender has a null tender ID.
+Submission also creates a separate immutable ApprovalRequest with the same context.
+
+A missing mandatory document, absent pricing schedule, unreadable source, uncertain fit,
+unknown mandatory status or unverified evidence prevents approval. Explicitly flagged
+BusinessProfile.unverified_fields stop drafting. Opposing active eligible and ineligible
+assessments for a required item are a conflict. Resolve it in the business records and
+mark obsolete assessments superseded. Document presence and human replies alone cannot
+verify a claim. Broad searches and category inventories remain advisory.
+
+#### Resumption
+
+```mermaid
+sequenceDiagram
+    participant U as Authenticated host
+    participant W as Workflows
+    participant DB as PostgreSQL
+    participant G as LangGraph
+    U->>W: recover(workflow_id, actor, reply)
+    W->>DB: Lock business thread and load latest checkpoint
+    W->>W: Check authority, interrupt, decision and request binding
+    W->>G: Command with resume keyed by interrupt ID
+    G->>DB: Reload request and current evidence
+    alt Revision or corrected information
+        G->>DB: Record actor and reference IDs, clear prior authorisation
+        G->>G: Reassess, prepare next version and pause for review
+    else Application review accepted
+        G->>G: Finish preparation or request separate submission approval
+    else Submission authorised
+        G->>DB: Persist version-specific approved snapshot
+        G->>G: Supervisor may select simulation
+    else Rejected or cancelled
+        G->>DB: Record cancellation and withdraw pending draft
+    end
+    G-->>U: Next interrupt or terminal state
+```
+
+Decisions use the current interrupt ID. Review and submission also require the matching
+request ID and digest. A repeated reply for a consumed interrupt is refused. A replay of
+the same node after a commit can reuse the same actor and decision. A revision retains
+completed history, invalidates the previous gate and reloads the data. Information is
+provided as references to scoped records that the host has already corrected.
+Approval is checked against the current application row, immutable version, exact bytes,
+source fingerprint, eligibility and deadline. Simulation rechecks authority and these
+conditions immediately before writing. Historical approved snapshots remain auditable
+when a change makes them unusable. Older pending checkpoints without this gate context
+must be restarted as new workflows before simulation.
+
+#### Error recovery
+
+```mermaid
+sequenceDiagram
+    participant G as Graph
+    participant T as Tool
+    participant DB as PostgreSQL
+    participant H as Human
+    alt Read or replay-safe operation
+        G->>T: Invoke within reserved budget
+        T-->>G: Transient error
+        loop Bounded exponential backoff
+            G->>T: Retry eligible operation
+        end
+        opt Attempts exhausted and fallback unavailable
+            G->>H: Interrupt with failure reference
+        end
+    else Simulated submission
+        G->>DB: Reserve or find operation for this version
+        G->>DB: Look up matching receipt on replay
+        opt No receipt and current approval valid
+            G->>DB: Commit receipt and simulated status atomically
+        end
+        Note over G,DB: Timeout or crash may hide the commit
+        G->>DB: Reconcile by deterministic receipt ID
+        alt Receipt matches
+            G->>DB: Confirm operation and reuse receipt
+        else Uncertain and no receipt
+            G->>H: Pause before explicit retry
+            H->>G: Retry
+            G->>DB: Reconcile again before any write
+        end
+    end
+```
+
+| Error kind | Recovery |
+| --- | --- |
+| transient | Connection failures, timeouts and rate limits use bounded backoff on replay-safe tasks. Initial delay is 50 ms with factor 2 and jitter. |
+| permanent | Stop automatic attempts. Investigate through the failure interrupt. |
+| validation | Malformed structured output pauses for correction. |
+| permission | Denied routes and stale authority block execution. Unauthorised host replies leave the interrupt intact. |
+| human_action_required | Missing evidence or write conflict needs human intervention. |
+
+An optional source callback returns UUIDs filtered against the scoped open catalogue.
+When unavailable, the graph uses that catalogue and records the fallback. Without a
+local result it retries within budget. PDF text extraction can fall back to configured
+OCR on blank pages or parser errors. Unreadable evidence stays in manual review.
+
+Submission has no automatic retry policy. The operation key derives from workflow,
+version UUID and digest. A unique company/version constraint protects reservations.
+A separate receipt key and unique application/version constraint protect the effect.
+The receipt and application update share a transaction. An acknowledgement failure
+triggers a fresh read. A crash leaves a started operation for replay. PostgreSQL is the
+sole authority for simulated receipts, so a missing receipt after reconciliation means
+there was no committed effect. An inconsistent confirmed operation blocks execution.
+If the database itself is unavailable, restore connectivity and recover the same thread.
+
+## Simulated receipts and response follow-up
+
+The supervisor calls the injected TenderSubmissionService. The only implementation,
+SimulatedTenderSubmissionService, reserves an operation and runs the local simulation
+under the existing approval policy. It checks the approved version against the current
+manifest and mandatory validation rows, then rechecks the closing time and evidence.
+The immutable SubmissionRecord stores its UUID, SIM reference, status, application,
+approval, version and digest. Its creation timestamp is the submission time. The
+operation record separately tracks uncertain or confirmed execution.
+
+Migration 007 adds an inbox and notifications. Every simulated delivery has a stable
+event UUID. Repeating the same event and receipt returns the original ID. A different
+message or receipt under that key is rejected. Composite foreign keys scope each link
+to the configured business. Legacy responses may lack child links.
+
+```mermaid
+sequenceDiagram
+    participant UI as Demo or test
+    participant DB as PostgreSQL
+    participant W as APScheduler worker
+    participant G as Follow-up StateGraph
+    participant H as Authorised reviewer
+    UI->>DB: Insert event UUID for simulated receipt
+    W->>DB: Poll unprocessed IDs
+    W->>G: Lock and start or recover event thread
+    G->>DB: Resolve receipt, application and supervisor thread
+    G->>G: Match template or validate structured interpretation
+    G->>DB: Commit response, notification, execution and event
+    alt Exact acknowledgement
+        G->>DB: Checkpoint completed
+    else Consequential or custom notice
+        G->>DB: Checkpoint review interrupt
+    end
+    G-->>W: Durable state
+    W->>DB: Mark inbox delivery processed
+    UI->>DB: Read scoped notifications and source evidence
+    opt Human records local review
+        H->>G: Command with matching interrupt and verified actor
+        G->>DB: Persist reviewer, timestamp and completion
+    end
+```
+
+### Delivery and recovery
+
+The [APScheduler blocking scheduler](https://apscheduler.readthedocs.io/en/3.x/modules/schedulers/blocking.html)
+runs one interval job in a separate process. It coalesces missed runs and prevents
+overlapping polls in one worker. PostgreSQL holds the backlog. The schedule can be
+recreated on startup. A failed event remains pending while later events can progress.
+The ResponseProvider contract supplies pending identifiers and acknowledges durable
+delivery. SimulatedInbox stores the messages and validates receipt ownership.
+
+The child thread UUID derives from the business and event UUIDs. Its AgentExecution
+references the same application as the supervisor. The response records both thread
+IDs. An advisory lock serialises delivery and review of that event. Distinct notices
+can await review independently, even after the originating thread has completed.
+The follow-up graph checkpoints only identifiers and status. The original workflow
+keeps its historical snapshot. Notifications show subsequent events.
+
+A crash before the domain transaction commits can repeat classification. After commit,
+deterministic row keys let replay reuse the stored result. After checkpointing but
+before inbox acknowledgement, redelivery returns the existing interrupt or terminal
+state. Database uniqueness protects both the event-to-response and response-to-notification
+relationships. Processing an inbox item does not clear its human review.
+
+### Classification and authority
+
+Only the six exact synthetic templates bypass semantic classification. The optional
+ChatResponseClassifier uses structured LangChain output with tracing disabled. Its
+summary, dates, deadlines and requested actions must be literal excerpts. This checks
+provenance. A reviewer still needs to verify meaning. Suspected injection, invalid output, unavailable
+models and ambiguous interpretations route to manual review. Recommendations come
+from a category allowlist. The UI renders the original and extracts as untrusted plain
+text. Only a known acknowledgement closes automatically. All other notices interrupt.
+The follow-up graph has no submission, communication, pricing or contract tools.
+An authorised review only records that a human checked the message.
 
 ### Observability and evaluation
 

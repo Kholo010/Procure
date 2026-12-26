@@ -7,7 +7,7 @@ import pytest
 
 from tenderpilot.agents.contracts import Route
 from tenderpilot.agents.operations import PolicyError
-from tenderpilot.agents.workflows import Reply
+from tenderpilot.agents.workflows import DemoRestartError, Reply, Scenario
 from tenderpilot.domain import models as m
 from tenderpilot.infrastructure.database import DatabaseSettings, connect
 from tenderpilot.infrastructure.migrate import migrate
@@ -22,12 +22,9 @@ pytestmark = [
 ]
 
 
-def test_postgres_resume(
-    transport: m.BusinessProfile,
-    tender: m.TenderOpportunity,
-    evidence_rows: list[m.CompanyRecord],
-    reasoner: Mock,
-) -> None:
+def setup_database(
+    transport: m.BusinessProfile, tender: m.TenderOpportunity, evidence_rows: list[m.CompanyRecord]
+) -> DatabaseSettings:
     settings = DatabaseSettings()
     with connect(settings) as db:
         migrate(db)
@@ -38,38 +35,93 @@ def test_postgres_resume(
             repo.add(row)
     with checkpointer(settings) as saver:
         saver.setup()
+    return settings
+
+
+@pytest.mark.parametrize("fault", ["lost_ack", "crash"])
+def test_postgres_resume(  # noqa: PLR0913, PLR0917
+    fault: str,
+    monkeypatch: pytest.MonkeyPatch,
+    transport: m.BusinessProfile,
+    tender: m.TenderOpportunity,
+    evidence_rows: list[m.CompanyRecord],
+    reasoner: Mock,
+) -> None:
+    settings = setup_database(transport, tender, evidence_rows)
     reviewer = uuid4()
 
     def authorize(owner: UUID, actor: UUID) -> bool:
         return owner == transport.id and actor == reviewer
 
     with postgres_workflows(settings, transport.id, reasoner, authorize=authorize) as service:
-        waiting = service.start(
-            "Simulate an application", tender_id=tender.id, allow_simulation=True
-        )
-        assert waiting["status"] == "waiting"
-        thread = UUID(waiting["workflow_id"])
-        draft = UUID(waiting["drafts"][0])
+        thread = uuid4()
+        with pytest.raises(DemoRestartError) as stopped:
+            service.start(
+                "Simulate an application",
+                tender_id=tender.id,
+                allow_simulation=True,
+                workflow_id=thread,
+                scenarios=(
+                    Scenario.RESTART,
+                    Scenario.SUBMISSION_TIMEOUT,
+                    Scenario.DUPLICATE_SUBMISSION,
+                ),
+            )
+        assert stopped.value.args == (thread,)
     with (
         postgres_workflows(settings, uuid4(), reasoner, authorize=authorize) as wrong,
         pytest.raises(PolicyError),
     ):
         wrong.recover(thread)
     with postgres_workflows(settings, transport.id, reasoner, authorize=authorize) as restored:
+        draft = UUID(restored.recover(thread)["drafts"][0])
         assert restored.application_thread(draft) == thread
         snapshot = restored.resume_application(draft)
+        assert snapshot["task"] == "review"
         reply = Reply(
             interrupt_id=snapshot["__interrupt__"][0].id,
             decision="approve",
             digest=snapshot["digest"],
             request_id=UUID(snapshot["pending_approvals"][0]),
         )
-        finished = restored.recover(thread, actor=reviewer, reply=reply)
+        approval = restored.recover(thread, actor=reviewer, reply=reply)
+        assert approval["task"] == "approval"
+        assert approval["completed"] == snapshot["completed"]
+    with postgres_workflows(settings, transport.id, reasoner, authorize=authorize) as restored:
+        pending = restored.recover(thread)
+        assert pending["prompt"] == approval["prompt"]
+        approval_reply = Reply(
+            interrupt_id=pending["__interrupt__"][0].id,
+            decision="approve",
+            digest=pending["digest"],
+            request_id=UUID(pending["pending_approvals"][0]),
+        )
+        if fault == "crash":
+            monkeypatch.setattr(
+                "tenderpilot.agents.submission.acknowledge", Mock(side_effect=ProcessStopped)
+            )
+            with pytest.raises(ProcessStopped):
+                restored.recover(thread, actor=reviewer, reply=approval_reply)
+            with connect(settings) as db:
+                repo = PostgresRepository(db, transport.id)
+                assert len(repo.find(m.SubmissionRecord)) == 1
+                assert [op.status for op in repo.find(m.SubmissionOperation)] == ["started"]
+        else:
+            completed = restored.recover(thread, actor=reviewer, reply=approval_reply)
+            assert completed["errors"][-1]["kind"] == "transient"
+    simulator = Mock(side_effect=AssertionError)
+    monkeypatch.setattr("tenderpilot.agents.operations.simulate", simulator)
+    with postgres_workflows(settings, transport.id, reasoner, authorize=authorize) as restored:
+        finished = restored.recover(thread)
+        simulator.assert_not_called()
         assert finished["status"] == "completed"
         assert restored.recover(thread)["submissions"] == finished["submissions"]
     with connect(settings) as db:
         repo = PostgresRepository(db, transport.id)
         assert len(repo.find(m.SubmissionRecord)) == 1
+        assert [o.status for o in repo.find(m.SubmissionOperation)] == ["confirmed"]
+        assert len(repo.find(m.HumanRequest)) == 2
+        assert len(repo.find(m.ApplicationVersion)) == 1
         events = repo.find(m.AgentEvent, execution_id=str(thread))
         assert {"evaluate", "prepare", "approval", "resume", "submit", "monitor", "finish"} <= {
             row.action for row in events

@@ -180,6 +180,7 @@ class Optimizer:
             citation += " | " + " | ".join(self.sources[key])
         self.report.append(
             m.ValidationItem(
+                blockers=tuple(sorted(item.blockers)),
                 requirement_id=req.id,
                 requirement=req.description,
                 classification="unknown"
@@ -264,21 +265,16 @@ class Optimizer:
                 "status": status,
             }
         )
-        saved = self.repo.update(updated)
-        if self.ready and simulation:
-            self.repo.add(
-                m.ApprovalRequest(
-                    id=identifier(self.state, "request"),
-                    business_id=saved.business_id,
-                    application_id=saved.id,
-                    package_version=saved.package_version,
-                    package_digest=self.version.archive_digest,
-                )
-            )
-        return saved
+        return self.repo.update(updated)
 
 
 def prepare(repo: WorkflowRecords, state: State, brain: Reasoning) -> dict[str, Any]:
+    if profile(repo, state).unverified_fields:
+        return {
+            "ready": False,
+            "missing": ["business_profile"],
+            "blockers": ["unverified_information"],
+        }
     key = identifier(state, "application")
     app = repo.get(m.TenderApplication, key)
     if not app:
@@ -301,6 +297,14 @@ def prepare(repo: WorkflowRecords, state: State, brain: Reasoning) -> dict[str, 
     if not version:
         raise LookupError
     return {
+        "blockers": sorted(
+            {
+                reason
+                for row in version.report
+                if row.classification != "optional"
+                for reason in row.blockers
+            }
+        ),
         "drafts": [str(key)],
         "version_id": str(version.id),
         "ready": version.ready,
@@ -310,7 +314,7 @@ def prepare(repo: WorkflowRecords, state: State, brain: Reasoning) -> dict[str, 
             if row.status == "unresolved" and row.classification != "optional"
         ],
         "digest": app.package_digest,
-        "pending_approvals": [str(identifier(state, "request"))]
-        if app.status == m.ApplicationStatus.AWAITING_APPROVAL
-        else [],
+        "application_revision": app.version,
+        "application_version": app.package_version,
+        "pending_approvals": [],
     }
