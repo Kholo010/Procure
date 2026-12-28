@@ -200,6 +200,16 @@ class OpportunityStatus(StrEnum):
 
 
 class TenderOpportunity(CompanyRecord):
+    description: Text | None = None
+    published_at: AwareDatetime | None = None
+    location: Text | None = None
+    document_urls: tuple[HttpUrl, ...] = ()
+    submission_instructions: Text | None = None
+    eligibility_criteria: Text | None = None
+    mandatory_requirements: tuple[Text, ...] = ()
+    optional_requirements: tuple[Text, ...] = ()
+    release_date: AwareDatetime | None = None
+    ocid: Text | None = None
     industry: Text | None = None
     reference: Text
     title: Text

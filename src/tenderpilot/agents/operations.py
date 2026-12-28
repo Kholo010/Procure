@@ -1,12 +1,13 @@
 import json
 from collections.abc import Callable
+from datetime import timedelta
 from hashlib import sha256
 from typing import Any, NamedTuple
 from uuid import UUID, uuid5
 
 from langchain_core.tools import tool
 
-from tenderpilot.agents.contracts import Assessment, Reasoning, State
+from tenderpilot.agents.contracts import State
 from tenderpilot.application.documents import expiry
 from tenderpilot.application.repositories import WorkflowRecords
 from tenderpilot.domain import models as m
@@ -50,15 +51,27 @@ def require_available(repo: WorkflowRecords, tender_id: UUID) -> None:
         raise ExistingApplicationError
 
 
-def discover(repo: WorkflowRecords) -> list[str]:
+def discover(repo: WorkflowRecords, objective: str = "") -> list[str]:
     @tool
-    def open_opportunities() -> list[str]:
+    def search_tenders() -> list[str]:
         """List open opportunities in the current business catalogue."""
         tenders = repo.find(m.TenderOpportunity, status=m.OpportunityStatus.OPEN)
         occupied = occupied_tenders(repo)
-        return [str(t.id) for t in tenders if t.id not in occupied and t.closes_at > m.now()]
+        text = objective.casefold()
+        now = m.now()
+        return [
+            str(t.id)
+            for t in sorted(tenders, key=lambda row: row.closes_at)
+            if t.id not in occupied
+            and t.closes_at > now
+            and ("30 days" not in text or t.closes_at <= now + timedelta(days=30))
+            and (
+                "transport" not in text
+                or "transport" in f"{t.title} {t.industry} {t.description}".casefold()
+            )
+        ]
 
-    return open_opportunities.invoke({})
+    return search_tenders.invoke({})
 
 
 def inventory(repo: WorkflowRecords, categories: list[str]) -> list[str]:
@@ -104,7 +117,19 @@ def evidence(repo: WorkflowRecords, target: str) -> Evidence:
     missing = []
     verified = {}
     disqualified = False
-    if not requirements:
+    if (
+        not requirements
+        or not set(tender.mandatory_requirements).issubset(
+            r.description for r in requirements if r.mandatory
+        )
+        or (
+            tender.ocid
+            and any(
+                r.created_at < tender.updated_at and r.updated_at < tender.updated_at
+                for r in requirements
+            )
+        )
+    ):
         missing.append("requirements_unknown")
     for requirement in requirements:
         key = str(requirement.id)
@@ -147,36 +172,6 @@ def evidence(repo: WorkflowRecords, target: str) -> Evidence:
             doc.sha256 or "",
         ]
     return Evidence(tender, requirements, verified, missing, disqualified)
-
-
-def evaluate(repo: WorkflowRecords, state: State, brain: Reasoning) -> Assessment:
-    tender, requirements, verified, missing, disqualified = evidence(repo, state["candidate"])
-    company = profile(repo, state)
-    fit = brain.evaluate(
-        {
-            "objective": state["objective"],
-            "industry": company.capability.industry,
-            "services": company.capability.services,
-            "products": company.capability.products,
-            "title": tender.title,
-            "province": tender.province,
-            "requirements": [r.description for r in requirements],
-        }
-    )
-    closed = tender.status != m.OpportunityStatus.OPEN or tender.closes_at <= m.now()
-    return Assessment(
-        fit=fit.fit,
-        eligibility="closed"
-        if closed
-        else "ineligible"
-        if disqualified
-        else "review"
-        if missing
-        else "eligible",
-        shortlisted=False,
-        references=[row[0] for row in verified.values()],
-        missing=missing,
-    )
 
 
 def source_digest(repo: WorkflowRecords, company: m.BusinessProfile, facts: Evidence) -> str:

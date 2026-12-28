@@ -53,7 +53,11 @@ def application_options(s: State, goal: Goal) -> set[Action]:  # noqa: PLR0911
     result = s["assessments"][s["target"]]
     if result["fit"] == "unsuitable" or result["eligibility"] in {"closed", "ineligible"}:
         return set()
-    if result["fit"] == "uncertain" or "requirements_unknown" in result["missing"]:
+    if (
+        result["fit"] == "uncertain"
+        or "requirements_unknown" in result["missing"]
+        or any(key.startswith("review/") for key in result["missing"])
+    ):
         return allowed | {Action.INPUT}
     return allowed | {Action.PREPARE}
 

@@ -15,6 +15,7 @@ from tenderpilot.agents.contracts import Limits, Reasoning, State
 from tenderpilot.agents.graph import Sessions, build_graph
 from tenderpilot.agents.operations import PolicyError, require, require_available
 from tenderpilot.agents.submission import TenderSubmissionService
+from tenderpilot.application.discovery import Refresh
 from tenderpilot.domain import models as m
 
 MAX_OBJECTIVE = 2000
@@ -52,7 +53,7 @@ class Workflows:
         *,
         lock: Callable[[UUID], AbstractContextManager[Any]],
         authorize: Callable[[UUID, UUID], bool],
-        source: Callable[[UUID], list[UUID]] | None = None,
+        source: Refresh | None = None,
         submitter: TenderSubmissionService | None = None,
     ) -> None:
         self.owner = business_id

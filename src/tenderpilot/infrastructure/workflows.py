@@ -9,6 +9,7 @@ from psycopg.conninfo import make_conninfo
 from tenderpilot.agents.contracts import Reasoning
 from tenderpilot.agents.operations import require
 from tenderpilot.agents.workflows import Workflows
+from tenderpilot.application.discovery import Refresh
 from tenderpilot.application.documents import Citation
 from tenderpilot.application.repositories import WorkflowRecords
 from tenderpilot.infrastructure.database import DatabaseSettings, connect
@@ -53,7 +54,7 @@ def postgres_workflows(  # noqa: PLR0913
     *,
     authorize: Callable[[UUID, UUID], bool],
     embeddings: Embeddings | None = None,
-    source: Callable[[UUID], list[UUID]] | None = None,
+    source: Refresh | None = None,
 ) -> Generator[Workflows]:
     @contextmanager
     def session() -> Generator[WorkflowRecords]:

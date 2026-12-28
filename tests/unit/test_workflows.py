@@ -1,5 +1,7 @@
+import json
 from contextlib import nullcontext
 from io import BytesIO
+from pathlib import Path
 from threading import Barrier
 from typing import Any
 from unittest.mock import Mock
@@ -9,6 +11,7 @@ from zipfile import ZipFile
 import pytest
 from docx import Document
 from langgraph.checkpoint.memory import InMemorySaver
+from pydantic import HttpUrl
 
 from tenderpilot.agents.contracts import (
     ChatReasoning,
@@ -21,7 +24,9 @@ from tenderpilot.agents.contracts import (
     SourceChoice,
 )
 from tenderpilot.agents.operations import ExistingApplicationError, PolicyError
+from tenderpilot.agents.tender_tools import tender_tools
 from tenderpilot.agents.workflows import Reply, Scenario, Workflows
+from tenderpilot.application.discovery import FixtureSource, SearchLimits, search
 from tenderpilot.application.documents import Citation
 from tenderpilot.domain import models as m
 
@@ -100,9 +105,11 @@ def test_parallel_and_direct(
         return Evaluation(fit="suitable" if ctx["title"] == tender.title else "unsuitable")
 
     reasoner.evaluate.side_effect = evaluate
-    result = service.start("Find suitable transport tenders")
+    result = service.start("Find suitable tenders")
     assert result["completed"] == ["discover", "evaluate"]
-    assert result["selected"] == [str(tender.id)]
+    assert not result["selected"]
+    assert result["assessments"][str(tender.id)]["eligibility"] == "insufficient_information"
+    assert result["assessments"][str(tender.id)]["fit"] == "suitable"
     assert len(result["assessments"]) == 2
     assert result["calls"] == 3
     assert result["status"] == "completed"
@@ -377,7 +384,7 @@ def test_revision_selects_cited_evidence(
     result = service.start("Prepare draft", tender_id=tender.id)
     assert result["ready"]
     assert text not in str(result)
-    assert records.queries == ["Passenger cover"]
+    assert records.queries == [tender.title, "Passenger cover"]
     first, second = records.find(m.ApplicationVersion)
     assert first.report[0].deficiency == "unclear"
     assert not first.ready
@@ -761,3 +768,121 @@ def test_independent_threads(
     assert service.resume_application(UUID(second["drafts"][0]))["prompt"] == second["prompt"]
     assert respond(service, respond(service, second))["status"] == "completed"
     assert [str(r.application_id) for r in records.find(m.SubmissionRecord)] == second["drafts"]
+
+
+def test_grounded_tools(
+    records: Records,
+    reasoner: Mock,
+    tender: m.TenderOpportunity,
+    evidence_rows: list[m.CompanyRecord],
+) -> None:
+    for row in evidence_rows:
+        records.add(row)
+    records.update(
+        tender.model_copy(update={"document_urls": (HttpUrl("https://example.invalid/a"),)})
+    )
+    quote = "Provide a licence."
+    reasoner.evaluate.return_value = Evaluation.model_validate(
+        {
+            "fit": "suitable",
+            "relevance": 88,
+            "capabilities": ["services"],
+            "criteria": [
+                {"source": "attachment/0/page/1", "quote": quote, "mandatory": True},
+                {
+                    "source": "attachment/0/page/1",
+                    "quote": "Optional route map.",
+                    "mandatory": False,
+                },
+            ],
+        }
+    )
+    tools = {
+        t.name: t
+        for t in tender_tools(
+            records, tender.business_id, reasoner, lambda _url: [quote + " Optional route map."]
+        )
+    }
+    args = {"tender_id": str(tender.id)}
+    assert tools["search_tenders"].invoke({"query": "transport"})[0]["id"] == str(tender.id)
+    assert "email" not in tools["get_business_profile"].invoke({})
+    assert tools["get_tender_details"].invoke(args)["notice"]["reference"] == tender.reference
+    assert quote in tools["download_tender_documents"].invoke(args)["attachment/0/page/1"]
+    extracted = tools["extract_tender_requirements"].invoke({**args, "index": 0})
+    assert [e["mandatory"] for e in extracted] == [True, False]
+    review = tools["evaluate_tender_eligibility"].invoke({**args, "index": 0})
+    assert review["eligibility"] == "potentially_eligible"
+    assert review["criteria"][0]["source"] == "attachment/0/page/1"
+    assert quote not in str(review)
+    assert review["missing"] == ["review/attachment/0/page/1/0"]
+    with pytest.raises(PolicyError):
+        tools["extract_tender_requirements"].invoke(args)
+    with pytest.raises(PolicyError):
+        tools["get_tender_details"].invoke({"tender_id": str(uuid4())})
+    reasoner.evaluate.return_value = Evaluation(fit="suitable", citations=["unsupported"])
+    with pytest.raises(PolicyError):
+        tools["evaluate_tender_eligibility"].invoke(args)
+    reasoner.evaluate.return_value = Evaluation(
+        fit="suitable", relevance=100, capabilities=["services"]
+    )
+    report = tools["evaluate_tender_eligibility"].invoke(args)
+    assert report["eligibility"] == "eligible"
+    assert report["relevance"] == 100
+    assert str(evidence_rows[1].id) in str(report["citations"])
+    records.update(tender.model_copy(update={"closes_at": m.now()}))
+    reasoner.evaluate.side_effect = AssertionError
+    assert tools["evaluate_tender_eligibility"].invoke(args)["blockers"] == ["notice_closed"]
+
+
+def test_opportunity_dataset(transport: m.BusinessProfile, reasoner: Mock) -> None:
+    cases = json.loads((Path(__file__).parents[1] / "evaluations/opportunities.json").read_text())
+    repo = Records()
+    repo.add(transport)
+    source = FixtureSource(m.now().date())
+    result = search(transport.id, [source], SearchLimits())
+    for tender, case in zip(result.items, cases, strict=True):
+        assert tender.reference == case["reference"]
+        if tender.eligibility_criteria:
+            req = m.TenderRequirement(
+                business_id=transport.id,
+                opportunity_id=tender.id,
+                description=tender.eligibility_criteria,
+                mandatory=case["mandatory"],
+                source_locator="eligibility_criteria",
+            )
+            repo.add(req)
+            if case["assessment"]:
+                doc = m.SupportingDocument(
+                    business_id=transport.id,
+                    name="Fictional proof",
+                    storage_key="test",
+                    status=m.DocumentStatus.VERIFIED,
+                )
+                repo.add(doc)
+                repo.add(
+                    m.EligibilityAssessment(
+                        business_id=transport.id,
+                        document_id=doc.id,
+                        requirement_id=req.id,
+                        evidence_locator="page 1",
+                        rationale="Synthetic assessment",
+                        status=m.Eligibility(case["assessment"]),
+                    )
+                )
+    reasoner.evaluate.return_value = Evaluation(fit="suitable", relevance=100)
+    service = Workflows(
+        transport.id,
+        lambda: nullcontext(repo),
+        reasoner,
+        InMemorySaver(),
+        lock=lambda _key: nullcontext(),
+        authorize=lambda _owner, _actor: False,
+        source=lambda _owner: result,
+    )
+    state = service.start("Find tenders")
+    for tender, case in zip(result.items, cases, strict=True):
+        row = state["assessments"][str(tender.id)]
+        assert row["eligibility"] == case["expected"]
+        assert row["shortlisted"] == case["shortlist"]
+        assert row["summary"]
+        assert row["citations"]

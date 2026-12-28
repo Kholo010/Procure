@@ -6,7 +6,7 @@ The Streamlit editor uses an application service and a company-scoped repository
 and opens a Psycopg connection on demand. Compose provisions PostgreSQL 17, pgvector and
 a non-superuser role with its own schema. The migration command initializes domain and LangGraph checkpoint tables.
 The Streamlit Applications page calls a Python service boundary. OpenAI reasoning and embedding
-calls require explicit configuration. The optional APScheduler worker runs independently of Streamlit. No external procurement connector runs.
+calls require explicit configuration. The optional APScheduler worker runs independently of Streamlit. Live public discovery is opt-in.
 
 | Location | Responsibility |
 | --- | --- |
@@ -242,7 +242,7 @@ to the configured provider. Use fictional data. Tracing is disabled during graph
 ```mermaid
 flowchart TD
     Start([START]) --> S[Supervisor and route policy]
-    S -->|discover| D[Open catalogue tool]
+    S -->|discover| D[Optional OCDS refresh and catalogue search]
     S -->|documents| C[Document inventory tool]
     S -->|evaluate via Send| E
     subgraph E[Parallel evaluation subgraphs]
@@ -277,7 +277,7 @@ or import arbitrary tools. Invalid structured output pauses execution for invest
 
 | Objective | Available paths and constraints |
 | --- | --- |
-| Find suitable transport tenders | Search the local open catalogue. Evaluate a subset or the next batch. After a match, finish early or inspect remaining IDs. |
+| Find suitable transport tenders | Refresh configured sources and search the open catalogue. Evaluate a subset or the next batch. After a match, finish early or inspect remaining IDs. |
 | Evaluate a specific tender | Supply a scoped tender UUID. Skip discovery. Pause for ambiguous fit or unresolved eligibility. |
 | Identify missing compliance documents | Compare requested categories to current uploads. An empty category selection checks the general inventory. Missing categories are advisory. |
 | Prepare an application | Check inventory first or evaluate first. Save each draft. Interrupt on mandatory gaps before approval. |
@@ -290,6 +290,82 @@ rejected, superseded and review-only records. A shortlist can include a potentia
 pending evidence review. Confirmed mandatory ineligibility and closed tenders cannot
 advance. The workflow reads persisted requirement assessments and never promotes a
 model judgment or document upload to verified status.
+
+### Discovery and evaluation
+
+```mermaid
+flowchart LR
+    D[Discovery node] -->|opt in| S[TenderSource pages]
+    S --> T[Treasury OCDS]
+    S --> E[Eskom buyer filter]
+    S --> X[Transnet buyer filter]
+    E --> T
+    X --> T
+    F[Synthetic fixtures] --> N[Scoped deduplication]
+    T --> N
+    N --> P[(PostgreSQL catalogue)]
+    D --> P
+    P -->|open and unapplied| W[Parallel evaluation workers]
+    B[Profile and verified documents] --> W
+    W --> C[Check evidence references and hard constraints]
+    C --> J[Join assessments]
+    J --> H[Review or shortlist]
+```
+
+The application port in `application/discovery.py` accepts multiple providers. The
+workspace selects one view per refresh because all three live adapters share Treasury's
+[documented API](https://ocds-api.etenders.gov.za/swagger/v1/swagger.json).
+`Workspace.refresh` requests the Johannesburg lookback window, 50 releases per page,
+up to the configured page count. Pagination increments PageNumber against the fixed
+endpoint. The next link indicates continuation only. HTTP reads have a 10-second
+inactivity timeout, an 8 MB cap and disabled redirects. Malformed rows are counted
+as a source warning. Access denial stops that provider. Timeouts preserve previous
+pages and can fall back to saved rows. Fixtures require explicit injection.
+
+Migration 010 extends the opportunity payload and backfills defaults for optimistic
+updates. A UUID derived from the business, canonical buyer and reference collapses
+overlapping views. Newer release dates update the original ID. At equal dates an
+inactive status takes precedence. Changes advance the version used in approval
+digests. Review older requirements again after an imported amendment. A changed
+buyer name or reference may need manual reconciliation.
+
+In the sampled feed, tender.title carries the reference and tender.description carries
+the scope. The first line supplies a short display title. The tender period supplies
+publication and closing times. Only positive ZAR amounts populate estimated value.
+Explicit delivery addresses supply location. The source link points to the release by
+OCID. Blank statuses enter discovery as candidates. Published criteria and explicitly
+labelled mandatory or optional lines remain separate from reviewed TenderRequirement
+rows. Source text is untrusted. Model output cannot write requirements or assessments.
+
+`agents/tender_tools.py` exposes six LangChain tools bound to one repository and owner.
+Use `tender_tools(repo, owner, brain, TreasuryDocuments())` to enable public attachment
+reads. Omit the last argument to disable outbound file requests.
+
+| Tool | Authority and result |
+| --- | --- |
+| search_tenders | Search the refreshed open catalogue by title, issuer or reference |
+| get_tender_details | Read one scoped notice and its reviewed requirement citations |
+| download_tender_documents | Select a stored URL by index and return bounded untrusted page text |
+| extract_tender_requirements | Extract exact quotes and obligation classifications with source keys |
+| get_business_profile | Read relevant profile fields without contact information |
+| evaluate_tender_eligibility | Return the same policy-checked assessment used by the graph |
+
+The attachment reader accepts only the public HTTPS www.etenders.gov.za home/Download
+route with a constrained blob identifier for PDF, DOCX or TXT. It rebuilds the query,
+validates the file and reads at most eight pages of 4,000 characters each into the tool.
+Extraction and evaluation accept an optional attachment index. Missing text requires
+manual inspection. Keep tracing disabled and discard raw tool outputs after use.
+
+The worker supplies selected profile fields, current document categories, reviewed
+evidence IDs and up to five filtered retrieval excerpts when embeddings are enabled.
+Structured outputs select capability and document keys and quote criteria verbatim.
+Unknown references or fabricated quotes fail closed. Checkpoints hold source offsets,
+IDs, scores and short summaries. A closed notice or confirmed mandatory failure is
+ineligible before a model call. Unknown scope or uncertain fit requires more information.
+Outstanding checks with identifiable criteria yield potentially eligible. Eligible
+requires supported mandatory checks. Only suitable eligible or potential matches
+can be shortlisted. Unreviewed new obligations interrupt preparation. Submission
+retains its independent validation, version checks and human approval gates.
 
 ### Preparation and evaluator-optimizer subgraph
 
@@ -547,7 +623,7 @@ sequenceDiagram
 | permission | Denied routes and stale authority block execution. Unauthorised host replies leave the interrupt intact. |
 | human_action_required | Missing evidence or write conflict needs human intervention. |
 
-An optional source callback returns UUIDs filtered against the scoped open catalogue.
+An optional source callback returns a bounded search result or a legacy UUID filter.
 When unavailable, the graph uses that catalogue and records the fallback. Without a
 local result it retries within budget. PDF text extraction can fall back to configured
 OCR on blank pages or parser errors. Unreadable evidence stays in manual review.

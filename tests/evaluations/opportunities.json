@@ -1,0 +1,6 @@
+[
+  {"reference":"TP-101","mandatory":true,"assessment":"eligible","expected":"eligible","shortlist":true},
+  {"reference":"TP-102","mandatory":true,"assessment":"ineligible","expected":"ineligible","shortlist":false},
+  {"reference":"TP-103","mandatory":null,"assessment":null,"expected":"potentially_eligible","shortlist":true},
+  {"reference":"TP-104","mandatory":null,"assessment":null,"expected":"insufficient_information","shortlist":false}
+]

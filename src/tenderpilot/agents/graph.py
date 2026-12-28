@@ -18,10 +18,11 @@ from openai import (
 from psycopg import OperationalError
 from pydantic import ValidationError
 
-from tenderpilot.agents import human, optimizer, submission
+from tenderpilot.agents import evaluation, human, optimizer, submission
 from tenderpilot.agents import operations as ops
 from tenderpilot.agents.contracts import Action, Reasoning, Results, Route, State
 from tenderpilot.agents.policy import failure, permitted, route
+from tenderpilot.application.discovery import Refresh, SearchResult, persist
 from tenderpilot.application.repositories import WorkflowRecords, WriteConflictError
 from tenderpilot.domain import models as m
 
@@ -39,9 +40,9 @@ POLICY = RetryPolicy(
     max_attempts=5, initial_interval=0.05, backoff_factor=2.0, max_interval=2.0, retry_on=TRANSIENT
 )
 TOOLS = {
-    "discover": "open_opportunities",
+    "discover": "search_tenders",
     "documents": "missing_categories",
-    "evaluate": "assess_opportunity",
+    "evaluate": "evaluate_tender_eligibility",
     "prepare": "prepare_and_validate_package",
     "submit": "simulate_receipt",
     "monitor": "read_responses",
@@ -122,7 +123,7 @@ class Nodes:
         sessions: Sessions,
         brain: Reasoning,
         authorize: Authorize,
-        source: Callable[[UUID], list[UUID]] | None,
+        source: Refresh | None,
         submitter: submission.TenderSubmissionService,
     ) -> None:
         self.submission = submitter
@@ -190,35 +191,56 @@ class Nodes:
             audit(repo, state, result["task"], summary, result["status"], start, attempt)
         return result
 
+    def discover(self, repo: WorkflowRecords, state: State) -> dict[str, Any]:
+        ids = None
+        errors = []
+        try:
+            if "source_timeout" in state["scenarios"]:
+                raise TimeoutError
+            if self.source:
+                result = self.source(UUID(state["business_id"]))
+                if isinstance(result, SearchResult):
+                    persist(repo, result)
+                    for provider, code in result.errors.items():
+                        errors.append(
+                            {
+                                "kind": {
+                                    "invalid_records": "validation",
+                                    "access_denied": "permission",
+                                }.get(code, "transient"),
+                                "action": "discover",
+                                "attempt": 1,
+                                "fallback": f"catalogue/{provider}/{code}",
+                            }
+                        )
+                else:
+                    ids = set(map(str, result))
+        except TRANSIENT:
+            errors.append(
+                {"kind": "transient", "action": "discover", "attempt": 1, "fallback": "catalogue"}
+            )
+        catalogue = ops.discover(repo, state["objective"])
+        if errors and not catalogue and any(e["kind"] == "transient" for e in errors):
+            raise TimeoutError
+        if not catalogue and any(e["kind"] == "permission" for e in errors):
+            raise PermissionError
+        if ids is not None:
+            catalogue = [item for item in catalogue if item in ids]
+        limit = max(1, state["limits"]["tools"] - state["calls"] - 1)
+        return {"discovered": catalogue[:limit], "errors": errors}
+
     def execute(self, repo: WorkflowRecords, state: State) -> dict[str, Any]:
         match state["task"]:
             case Action.DISCOVER:
-                catalogue = ops.discover(repo)
-                try:
-                    if "source_timeout" in state["scenarios"]:
-                        raise TimeoutError
-                    if self.source:
-                        ids = set(map(str, self.source(UUID(state["business_id"]))))
-                        catalogue = [item for item in catalogue if item in ids]
-                except TRANSIENT:
-                    if not catalogue:
-                        raise
-                    return {
-                        "discovered": catalogue,
-                        "errors": [
-                            {
-                                "kind": "transient",
-                                "action": "discover",
-                                "attempt": 1,
-                                "fallback": "catalogue",
-                            }
-                        ],
-                    }
-                return {"discovered": catalogue}
+                return self.discover(repo, state)
             case Action.DOCUMENTS:
                 return {"missing": ops.inventory(repo, state["categories"])}
             case Action.EVALUATE:
-                return {"assessments": {state["candidate"]: ops.evaluate(repo, state, self.brain)}}
+                return {
+                    "assessments": {
+                        state["candidate"]: evaluation.evaluate(repo, state, self.brain)
+                    }
+                }
             case Action.PREPARE:
                 return optimizer.prepare(repo, state, self.brain)
             case Action.MONITOR:
@@ -334,7 +356,10 @@ def shortlist(state: State) -> dict[str, Any]:
     result = state["assessments"].get(key)
     if not result:
         return {}
-    selected = result["fit"] == "suitable" and result["eligibility"] in {"eligible", "review"}
+    selected = result["fit"] == "suitable" and result["eligibility"] in {
+        "eligible",
+        "potentially_eligible",
+    }
     return {"assessments": {key: {**result, "shortlisted": selected}}}
 
 
@@ -374,7 +399,11 @@ def join(state: State) -> dict[str, Any]:
         result["recheck"] = False
         if state["goal"] == "evaluate":
             assessment = state["assessments"][state["target"]]
-            if assessment["eligibility"] == "review" or assessment["fit"] == "uncertain":
+            if (
+                assessment["eligibility"]
+                in {"review", "potentially_eligible", "insufficient_information"}
+                or assessment["fit"] == "uncertain"
+            ):
                 result.update(status="waiting", task="input")
         if state["goal"] in {"prepare", "simulate"} and state["completed"].count("evaluate") == 0:
             blockers = [
@@ -404,7 +433,7 @@ def build_graph(  # noqa: PLR0913
     brain: Reasoning,
     saver: BaseCheckpointSaver,
     authorize: Authorize,
-    source: Callable[[UUID], list[UUID]] | None = None,
+    source: Refresh | None = None,
     *,
     submitter: submission.TenderSubmissionService | None = None,
 ) -> CompiledStateGraph:
