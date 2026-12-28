@@ -2,6 +2,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import streamlit as st
+import ui
 from pydantic import ValidationError
 
 from tenderpilot.application.repositories import WriteConflictError
@@ -34,8 +35,11 @@ def demo(receipts: list[SubmissionRecord]) -> None:
 
 
 def notifications() -> None:
-    st.title("Response notifications")
-    st.caption("Simulation only. Reviewing a notice never sends a reply or accepts terms.")
+    ui.heading(
+        "Notifications",
+        "Review simulated responses in Agent Activity. No external replies are sent.",
+        "Simulation only",
+    )
     if st.button("Refresh notifications"):
         st.rerun()
     receipts, rows = response_centre()
@@ -49,7 +53,7 @@ def notifications() -> None:
     )
     st.subheader(f"{count} awaiting review")
     for note, response, event in rows:
-        with st.container(border=True):
+        with st.container(border=True, key=f"card-{note.id}"):
             stamp = event.created_at.astimezone(ZONE)
             st.caption(f"{stamp:%d %b %Y at %H:%M SAST} · {refs[response.submission_id]}")
             st.subheader(response.status.value.replace("_", " ").capitalize())

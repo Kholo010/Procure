@@ -10,7 +10,14 @@ from langgraph.graph import END, START, StateGraph
 
 from tenderpilot.agents.contracts import Preparation, Reasoning, Review, State
 from tenderpilot.agents.drafting import Material, collect
-from tenderpilot.agents.operations import evidence, identifier, profile, require, source_digest
+from tenderpilot.agents.operations import (
+    evidence,
+    identifier,
+    profile,
+    require,
+    require_available,
+    source_digest,
+)
 from tenderpilot.application.repositories import WorkflowRecords
 from tenderpilot.application.word import Contents, render
 from tenderpilot.domain import models as m
@@ -278,6 +285,7 @@ def prepare(repo: WorkflowRecords, state: State, brain: Reasoning) -> dict[str, 
     key = identifier(state, "application")
     app = repo.get(m.TenderApplication, key)
     if not app:
+        require_available(repo, UUID(state["target"]))
         app = m.TenderApplication(
             id=key, business_id=UUID(state["business_id"]), opportunity_id=UUID(state["target"])
         )

@@ -18,6 +18,73 @@ calls require explicit configuration. The optional APScheduler worker runs indep
 | infra/postgres/ | First-volume database initialization |
 | tests/unit/ and tests/integration/ | Offline checks and opt-in database tests |
 
+## Streamlit presentation and service boundary
+
+[Streamlit navigation](https://docs.streamlit.io/develop/api-reference/navigation/st.navigation)
+in `app/Home.py` registers seven views and renders a persistent sidebar. Shared styling
+lives in `app/theme.css` and `.streamlit/config.toml`. `app/ui.py` handles display,
+form events, error messages and explicit user actions. `portal.py` composes scoped
+queries, archive previews, authentication and workflow commands. The views have no
+LangGraph imports or SQL. The response scheduler is a separate process.
+
+Migration 009 stores saved opportunities by business and tender in a separate table.
+Saving or removing a bookmark leaves evidence versions and approvals unchanged.
+The Opportunities page filters the available catalogue before showing saved records.
+Recommendations reflect recorded eligibility checks. Missing estimates remain unspecified.
+
+```mermaid
+flowchart LR
+    UI[Streamlit pages] -->|Render| Read[Company read models]
+    UI -->|Save or upload| Services[Profile and document services]
+    UI -->|Explicit request| Commands[Portal commands]
+    Commands -->|Authenticated decision| Graph[Workflow or response follow-up]
+    Commands -->|Start| Graph
+    Graph -->|Configured provider| Chat[OpenAI or offline demo]
+    Graph --> DB[(PostgreSQL)]
+    Read -->|Snapshot and records| DB
+    Services --> DB
+    Worker[Independent response worker] --> DB
+```
+
+Opening a page reads current records. Workflow inspection uses get_state without
+invocation. Session state holds UI context such as a form snapshot, the latest
+workflow ID and flash messages. The database owns execution state. Only explicit
+button events start work. The decision form disables Enter submission and keys
+actions by interrupt. The workflow service revalidates the actor, request and
+archive binding and serialises resumption. Old versions can only be downloaded.
+The same token resolves to a stable reviewer ID for the configured business.
+The server compares the credential locally and passes only the actor ID to the
+workflow. Shared deployments require user authentication and membership controls.
+
+### Dashboard measures
+
+- Completion counts 16 profile indicators, including company identity and contact
+  details, industry, services or products, geography, capacity, CSD, known compliance
+  statuses and preferences. A completed field makes no claim of compliance.
+- Ready documents are current verified revisions outside manual review with no
+  known past expiry. Missing categories are an advisory inventory. Expired files
+  appear separately. Preview displays an image or up to 12,000 extracted characters.
+- Discovery counts scoped catalogue rows. Eligibility is recalculated from opening
+  status, deadline, assessments and evidence. Unknown requirements need review.
+  Package preparation performs additional attachment and completeness checks.
+- Migration 008 adds optional tender industry metadata. Relevance gives 60 points
+  for matching business or preferred industry, 25 for home or preferred province
+  and 15 for shared service and title terms. Missing industry or profile leaves
+  a tender unscored. Ties favour earlier closing. The highest-ranked preparation
+  prompt selects the first eligible scored tender. Scores never grant eligibility.
+- Pending approvals count outstanding review and submission gates on interrupted
+  threads. Submitted counts simulated receipts. Recent activity uses persisted
+  event summaries, durations and retry metadata.
+
+### Fictional workspace
+
+TENDERPILOT_DEMO derives a separate UUID from BUSINESS_ID. A transaction-scoped
+advisory lock and the existing profile prevent repeated seeding. The demo creates
+synthetic source notices, documents and assessments. Its reasoning adapter exercises
+the same allowlists, checkpoints, validation, reviewer gates and idempotency checks.
+The demo UI bypasses live chat and embeddings. The monitor skips external classification.
+No supplier or tender details are fetched from procurement websites.
+
 ## Domain and persistence today
 
 The composition root in `bootstrap.py` reads BUSINESS_ID from trusted local configuration
@@ -60,7 +127,14 @@ unchanged payload and increment its version. A conflicting update or insert rais
 WriteConflictError. Events, approval snapshots, receipts and responses are append-only
 through the repository. A receipt must match an approved snapshot and current application
 version. A unique constraint prevents duplicate receipts per application version.
-The graph can simulate a receipt. There is no approval UI or built-in identity provider.
+The Applications page exposes separate review and simulated approval gates.
+Targeted workflow starts and resumptions take a PostgreSQL advisory lock scoped to
+the business and tender in addition to the workflow lock. A non-withdrawn application
+blocks new starts and excludes its tender from discovery and dashboard ranking.
+The preparation node repeats the check before creating an application so a delayed
+workflow cannot open another draft. Revisions use the existing application ID.
+Applications reads the full catalogue to retain tender metadata and history.
+A single reviewer token is suitable only for the local portfolio demonstration.
 
 Run `uv run python -m tenderpilot.infrastructure.migrate` from the repository root.
 The runner serializes migrations with an advisory transaction lock, applies numbered SQL
@@ -381,6 +455,16 @@ BusinessProfile.unverified_fields stop drafting. Opposing active eligible and in
 assessments for a required item are a conflict. Resolve it in the business records and
 mark obsolete assessments superseded. Document presence and human replies alone cannot
 verify a claim. Broad searches and category inventories remain advisory.
+
+Applications and Agent Activity share the evidence review form. It separates the
+saved version's validation findings from current profile and document data. For an
+input interrupt, the portal authenticates the reviewer, locks the workflow, checks
+the active interrupt and version, and saves scoped corrections in one database
+transaction. New eligibility assessments require an explicit reviewer confirmation,
+a current verified document, a location and a rationale. Conflicting or negative
+assessments cannot be overridden here. Files use the existing ingestion pipeline.
+After commit, only record IDs pass to the standard resume path. If resumption fails,
+saved corrections remain available through **Corrected records**.
 
 #### Resumption
 

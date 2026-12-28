@@ -2,7 +2,7 @@
 
 A Python 3.12 portfolio project for South African tender management. The current milestone
 includes a business profile editor, cited vector search and editable Word application packages.
-A separate LangGraph API supports local opportunity evaluation, draft preparation,
+The Streamlit workspace and LangGraph API support opportunity evaluation, draft preparation,
 human approval, simulated submission and response follow-up. A separate worker monitors
 the simulated inbox. The project will never submit a real tender.
 
@@ -46,10 +46,88 @@ command after pulling new SQL migrations, including on existing volumes.
 Editing .env alone will not rotate existing role passwords. Preserve the original credentials
 or rotate the roles in PostgreSQL as well. Use synthetic data locally.
 
+## Launch the Streamlit workspace
+
+After configuring the database above, run the following commands from the repository root.
+
+```sh
+uv sync --locked
+docker compose up -d --wait
+uv run python -m tenderpilot.infrastructure.migrate
+uv run streamlit run app/Home.py --server.address 127.0.0.1
+```
+
+Open [the local workspace](http://127.0.0.1:8501). Use the sidebar to navigate. On
+small screens, expand the sidebar using the upper-left control. Dates use Johannesburg
+time. The optional response worker runs in another terminal.
+
+### Offline model demo
+
+Set `TENDERPILOT_DEMO=true` in the private .env. Keep BUSINESS_ID and the database
+credentials configured. Restart Streamlit and any running monitor after changing
+workspaces. The demo needs PostgreSQL and works without OpenAI. Its separate business
+UUID is derived from BUSINESS_ID. The first visit seeds a fictional Gauteng passenger
+transport business, four files and five opportunities. Later visits retain your edits.
+Set the flag to false and restart to return to the original workspace.
+
+For human decisions, generate a private local token with `openssl rand -hex 32`.
+Store it securely and set REVIEWER_TOKEN in .env to that value. Enter the token
+only in the password field for the decision. A blank value or fewer than 24 characters
+disables human decisions. Never paste it into a prompt. This is a single local
+reviewer credential. The other workspace pages have no sign-in. Bind to loopback
+and use fictional data only.
+
+Once an application exists, its tender leaves Opportunities, dashboard rankings and
+agent discovery. Continue in **Applications → Documents** to review the current draft
+or add supporting files during a pending review. New files require verification and a
+fresh review of the updated version. Submitted tenders stay off the list. Withdrawal
+allows a fresh application if the tender is still open.
+
+Each dashboard tile opens its matching page. The eligibility and application tiles
+open filtered views. Choose **Documents ready** and click a row to view the
+image or extracted text and download the original revision. Select files on a page
+to review them together. The three-dot menu holds revision, indexing and deletion
+controls. Readiness is the percentage of current files that are verified, unexpired
+and free of manual review flags. The missing categories panel is a general inventory.
+
+1. On **Dashboard**, select the transport suggestion and click **Run agent**. Suggestions
+   fill the editable prompt. The demo recognises the suggested intents and tender
+   references using deterministic rules. Keep objectives free of sensitive details.
+2. Edit **Business Profile** and inspect the separate missing and expired inventories
+   in **Documents**. Upload several files together, preview them or save a replacement
+   with the same file type. Replacements create revisions under the selected filename.
+3. In **Opportunities**, select a tender and check **Requirements** and **Assessment**.
+   **Potential** means further eligibility review is required. **Save Opportunity** bookmarks
+   it for the business. Find bookmarks under **More Filters → Saved only**. Run migrations
+   before launching to create the bookmark table. **Discover New Tenders** runs the existing
+   catalogue discovery workflow. **Prepare Application** stops after draft review.
+   Under **Actions**, **Prepare for simulated submission**
+   opens the two-decision workflow. Both start new application threads.
+4. In **Applications**, search by reference, issuer or title and select a row.
+   Use **Checklist** for validation and **Documents** for the draft preview, evidence
+   and ZIP. **Activity** shows simulated receipts and responses. Open **Review & Approve**
+   to approve, revise or reject a pending version. For a simulation, approve the draft,
+   then approve the separate simulated submission. Reject, revise or cancel instead if
+   necessary. The system never signs documents or submits a real tender.
+5. In **Agent Activity**, inspect the checkpoint and chronological timeline. DEMO-03
+   illustrates missing assessments. In **Applications**, select DEMO-03 and open
+   **Review requested information**. Compare **What the agent found** with **What's missing**.
+   Use **View source** to inspect each linked file. A verified document still needs a
+   requirement-specific assessment. If the evidence supports the requirement, select
+   the file, cite a line or page and explain how it meets the requirement. Confirm
+   your findings, enter the reviewer token and choose **Provide information**.
+   The workflow rechecks the evidence and can pause again. Requested profile values
+   update the company profile. New uploads go to **Documents** for independent verification.
+   Use **Corrected records** for evidence already saved elsewhere. No correction approves a draft.
+6. In **Notifications**, inject a sample response. Run
+   `uv run python -m tenderpilot.monitor --once` in the same workspace. Refresh and
+   review the source. Open the matching follow-up under **Agent Activity** to record
+   local review. The worker never starts from a page render.
+
 ## Business profile
 
 Use this local editor with synthetic data only. Anyone with access to the running app
-can edit its configured company. There is no user authentication yet.
+can edit its configured company. The reviewer credential protects workflow decisions only.
 
 1. Enter the registered name, registration number, address, province, contact person,
    email, telephone and industry. Trading name and website are optional.
@@ -63,7 +141,7 @@ can edit its configured company. There is no user authentication yet.
 ## Supporting documents
 
 Run the migration command above to apply `002_documents.sql`, including on an existing volume.
-Save a business profile and open **Documents** in the Streamlit sidebar. Use **Process upload**
+Save a business profile and open **Documents** in the Streamlit sidebar. Choose **Upload Documents**, then **Process upload**
 to validate a file, extract text, classify it and save its metadata. Try the fictional files
 in [samples](samples) before enabling embeddings.
 
@@ -111,8 +189,8 @@ embeddings. They require no external model calls.
 
 Run `uv sync --locked` and `uv run python -m tenderpilot.infrastructure.migrate` before
 starting Streamlit. Migration 004 creates company-scoped version and archive storage.
-With the local database running, open **Applications** and select an existing tender.
-Set the following options in your private .env and restart Streamlit.
+Select an existing tender in **Opportunities**. Outside demo mode, configure live
+reasoning in your private .env and restart Streamlit.
 
 | Setting | Purpose |
 | --- | --- |
@@ -121,7 +199,7 @@ Set the following options in your private .env and restart Streamlit.
 | ENABLE_EMBEDDINGS | Set to true for pgvector retrieval. Index the relevant documents first. |
 | MAX_DRAFT_REVISIONS | Additional attempts after the initial draft, from 0 to 5. Default 2. |
 
-**Prepare new draft** starts a new workflow. Processing can send the objective, business
+**Prepare application** starts a new workflow. Processing can send the objective, business
 capabilities, requirements and selected evidence excerpts to OpenAI. Use synthetic data.
 With embeddings disabled, the draft can still cite existing assessment references and
 explicitly requested profile fields. Semantic retrieval requires embeddings.
@@ -138,8 +216,8 @@ validation.json and any required, verified attachments available for that versio
 
 A draft can be downloaded while incomplete. Bracketed placeholders specify what is missing
 and where to check. Mandatory gaps suspend the workflow before approval. Optional gaps
-remain visible for review. The page cannot sign, approve or submit. Use the Python
-resume API through an authenticated host after correcting the source records. Revisions
+remain visible for review. Use **Applications** or the authenticated Python resume
+API after correcting source records. Revisions
 from that workflow retain the same application ID. Editing a downloaded Word file does
 not change the stored version or its approval.
 
@@ -181,7 +259,7 @@ reasoning fixtures exercise these paths without an API key.
 
 ### Human decisions and recovery
 
-Apply migrations through 007 with `uv run python -m tenderpilot.infrastructure.migrate`.
+Apply migrations through 008 with `uv run python -m tenderpilot.infrastructure.migrate`.
 Use a trusted host with a real authorisation callback. A prepared package pauses for
 review. Simulation also requires `allow_simulation=True` at start and a second,
 explicit submission decision. No network submission is possible.
@@ -271,7 +349,8 @@ and the Streamlit injection control.
 
 ### Custom notices and review
 
-Sample notices use deterministic templates. To classify free-form simulation messages
+Sample notices use deterministic templates. Demo mode keeps custom messages local
+for human review. Outside demo mode, to classify free-form simulation messages
 with OpenAI, set RESPONSE_CHAT_MODEL and OPENAI_API_KEY in the worker environment.
 This sends the simulated message to OpenAI. Only use synthetic data. Without a configured
 model, custom notices go to manual review. The full message remains available alongside
@@ -288,9 +367,11 @@ Only pass the interrupt ID shown to that reviewer for that event.
 ```python
 from tenderpilot.monitor import follow_ups
 
+
 def inspect_notice(settings, business_id, event_id):
     with follow_ups(settings, business_id) as worker:
         return worker.process(event_id)
+
 
 def record_review(settings, business_id, event_id, actor_id, displayed_id, authorize):
     with follow_ups(settings, business_id, authorize=authorize) as worker:
@@ -298,7 +379,7 @@ def record_review(settings, business_id, event_id, actor_id, displayed_id, autho
 ```
 
 The host supplies DatabaseSettings and a membership check for the authenticated actor.
-The Streamlit demo has no login and cannot close reviews.
+Agent Activity uses the configured local reviewer credential to close follow-ups.
 
 ## Development
 

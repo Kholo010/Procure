@@ -10,4 +10,5 @@ def test_home_loads(monkeypatch: pytest.MonkeyPatch) -> None:
         timeout=15
     )
     assert not page.exception
-    assert page.title[0].value == "TenderPilot AI"
+    assert page.error
+    assert len(page.get("page_link")) == 7

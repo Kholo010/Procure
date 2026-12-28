@@ -200,6 +200,7 @@ class OpportunityStatus(StrEnum):
 
 
 class TenderOpportunity(CompanyRecord):
+    industry: Text | None = None
     reference: Text
     title: Text
     issuer: Text

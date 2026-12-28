@@ -86,7 +86,8 @@ def test_postgres_package(
         responses = Document(BytesIO(archive.read("03-responses.docx")))
         assert any("wheelchair" in p.text for p in responses.paragraphs)
         assert b"chunk 0" in archive.read("validation.json")
-    page = AppTest.from_file(str(Path("app/pages/2_Applications.py").resolve())).run(timeout=15)
+    page = AppTest.from_file(str(Path("app/Home.py").resolve()), default_timeout=15).run()
+    page.switch_page("pages/2_Applications.py").run()
     assert not page.exception
     assert page.get("download_button")
     monkeypatch.setenv("BUSINESS_ID", str(uuid4()))
