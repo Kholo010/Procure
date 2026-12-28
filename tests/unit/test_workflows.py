@@ -20,7 +20,7 @@ from tenderpilot.agents.contracts import (
     Route,
     SourceChoice,
 )
-from tenderpilot.agents.operations import PolicyError
+from tenderpilot.agents.operations import ExistingApplicationError, PolicyError
 from tenderpilot.agents.workflows import Reply, Scenario, Workflows
 from tenderpilot.application.documents import Citation
 from tenderpilot.domain import models as m
@@ -302,6 +302,10 @@ def test_flexible_order(
     first = service.start("Prepare an application", tender_id=tender.id)
     assert first["completed"] == ["documents", "evaluate", "prepare"]
     reasoner.decide.side_effect = initial
+    with pytest.raises(ExistingApplicationError):
+        service.start("Simulate", tender_id=tender.id, allow_simulation=True)
+    assert len(records.find(m.TenderApplication)) == 1
+    assert respond(service, first, "cancel")["status"] == "cancelled"
     second = service.start("Prepare an application", tender_id=tender.id)
     assert second["completed"] == ["evaluate", "prepare"]
     assert first["drafts"] != second["drafts"]
@@ -737,8 +741,19 @@ def test_independent_threads(
 ) -> None:
     for row in evidence_rows:
         records.add(row)
+    other = tender.model_copy(update={"id": uuid4(), "reference": "TEST-02"})
+    records.add(other)
+    requirement = records.find(m.TenderRequirement)[0].model_copy(
+        update={"id": uuid4(), "opportunity_id": other.id}
+    )
+    records.add(requirement)
+    records.add(
+        records.find(m.EligibilityAssessment)[0].model_copy(
+            update={"id": uuid4(), "requirement_id": requirement.id}
+        )
+    )
     first, second = [
-        service.start("Simulate", tender_id=tender.id, allow_simulation=True) for _ in range(2)
+        service.start("Simulate", tender_id=t.id, allow_simulation=True) for t in [tender, other]
     ]
     with pytest.raises(PolicyError):
         respond(service, {**first, "workflow_id": second["workflow_id"]})

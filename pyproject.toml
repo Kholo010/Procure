@@ -52,5 +52,6 @@ python-version = "3.12"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["app"]
 addopts = "--strict-markers --cov=tenderpilot --cov-fail-under=80"
 markers = ["integration: requires the local Compose database"]

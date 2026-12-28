@@ -71,7 +71,7 @@ def run_once() -> int:
     owner = Workspace().business_id
     model = MonitorSettings().response_chat_model
     classifier = None
-    if model and (key := DocumentSettings().openai_api_key):
+    if not Workspace().tenderpilot_demo and model and (key := DocumentSettings().openai_api_key):
         classifier = ChatResponseClassifier(
             ChatOpenAI(model=model, api_key=key, timeout=20, max_retries=1)
         )

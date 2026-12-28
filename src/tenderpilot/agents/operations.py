@@ -32,12 +32,31 @@ def profile(repo: WorkflowRecords, state: State) -> m.BusinessProfile:
     return company
 
 
+class ExistingApplicationError(PolicyError):
+    """Continue the existing application instead of creating another one."""
+
+
+def occupied_tenders(repo: WorkflowRecords) -> set[UUID]:
+    return {
+        a.opportunity_id
+        for a in repo.find(m.TenderApplication)
+        if a.status != m.ApplicationStatus.WITHDRAWN
+    }
+
+
+def require_available(repo: WorkflowRecords, tender_id: UUID) -> None:
+    applications = repo.find(m.TenderApplication, opportunity_id=str(tender_id))
+    if any(app.status != m.ApplicationStatus.WITHDRAWN for app in applications):
+        raise ExistingApplicationError
+
+
 def discover(repo: WorkflowRecords) -> list[str]:
     @tool
     def open_opportunities() -> list[str]:
         """List open opportunities in the current business catalogue."""
         tenders = repo.find(m.TenderOpportunity, status=m.OpportunityStatus.OPEN)
-        return [str(t.id) for t in tenders if t.closes_at > m.now()]
+        occupied = occupied_tenders(repo)
+        return [str(t.id) for t in tenders if t.id not in occupied and t.closes_at > m.now()]
 
     return open_opportunities.invoke({})
 

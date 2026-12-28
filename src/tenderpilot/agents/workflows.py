@@ -1,8 +1,8 @@
 from collections.abc import Callable
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from enum import StrEnum
 from typing import Any, cast
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
@@ -13,7 +13,7 @@ from pydantic import Field
 from tenderpilot.agents import human
 from tenderpilot.agents.contracts import Limits, Reasoning, State
 from tenderpilot.agents.graph import Sessions, build_graph
-from tenderpilot.agents.operations import PolicyError, require
+from tenderpilot.agents.operations import PolicyError, require, require_available
 from tenderpilot.agents.submission import TenderSubmissionService
 from tenderpilot.domain import models as m
 
@@ -67,6 +67,10 @@ class Workflows:
             "recursion_limit": 250,
         }
 
+    def tender_lock(self, target: str) -> AbstractContextManager[Any]:
+        # Multiple workflow IDs can target the same tender, including after a restart.
+        return self.lock(uuid5(self.owner, f"tender:{target}")) if target else nullcontext()
+
     def start(  # noqa: PLR0913
         self,
         objective: str,
@@ -81,11 +85,12 @@ class Workflows:
         key = workflow_id or uuid4()
         target = str(tender_id) if tender_id else ""
         require(isinstance(allow_simulation, bool) and 0 < len(objective.strip()) <= MAX_OBJECTIVE)
-        with self.lock(key), tracing_context(enabled=False):
+        with self.lock(key), self.tender_lock(target), tracing_context(enabled=False):
             with self.sessions() as repo:
                 require(repo.get(m.BusinessProfile, self.owner))
                 if tender_id:
                     require(repo.get(m.TenderOpportunity, tender_id))
+                    require_available(repo, tender_id)
                 require(not repo.get(m.AgentExecution, key))
                 repo.add(
                     m.AgentExecution(
@@ -165,7 +170,8 @@ class Workflows:
             if reply is None:
                 if snapshot.interrupts or not snapshot.next:
                     return {**state, "__interrupt__": snapshot.interrupts}
-                return self.graph.invoke(None, config, durability="sync")
+                with self.tender_lock(state["target"]):
+                    return self.graph.invoke(None, config, durability="sync")
             require(state.get("prompt") and actor and self.authorize(self.owner, actor))
             require(
                 len(snapshot.interrupts) == 1 and snapshot.interrupts[0].id == reply.interrupt_id
@@ -173,6 +179,7 @@ class Workflows:
             response = {**reply.model_dump(mode="json"), "actor": str(actor)}
             with self.sessions() as repo:
                 human.validate_reply(repo, state, response)
-            return self.graph.invoke(
-                Command(resume={reply.interrupt_id: response}), config, durability="sync"
-            )
+            with self.tender_lock(state["target"]):
+                return self.graph.invoke(
+                    Command(resume={reply.interrupt_id: response}), config, durability="sync"
+                )

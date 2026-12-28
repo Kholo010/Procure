@@ -139,7 +139,7 @@ def test_profile_form(
     db: Connection, monkeypatch: pytest.MonkeyPatch, transport: m.BusinessProfile
 ) -> None:
     monkeypatch.setenv("BUSINESS_ID", str(transport.id))
-    path = str(Path(__file__).resolve().parents[2] / "app/Home.py")
+    path = str(Path(__file__).resolve().parents[2] / "app/pages/Profile.py")
     page = AppTest.from_file(path).run(timeout=15)
     assert not page.exception
     for widget, value in zip(
@@ -181,7 +181,7 @@ def test_populated_form_preserves_optional_fields(
     with connect(DatabaseSettings()) as connection:
         migrate(connection)
         PostgresRepository(connection, transport.id).add(transport)
-    path = str(Path(__file__).resolve().parents[2] / "app/Home.py")
+    path = str(Path(__file__).resolve().parents[2] / "app/pages/Profile.py")
     page = AppTest.from_file(path).run(timeout=15)
     assert not page.exception
     page.button[0].click().run()
@@ -266,8 +266,8 @@ def test_documents_page(
     path = Path(__file__).resolve().parents[2] / "app/pages/1_Documents.py"
     page = AppTest.from_file(str(path)).run(timeout=15)
     assert not page.exception
-    assert "profile.txt" in page.expander[0].label
-    page.checkbox[0].check().run()
+    assert page.button(key=f"open-{doc.id}")
+    page.checkbox(key=f"confirm-{doc.id}").check().run()
     page.button(key=f"delete-{doc.id}").click().run()
     assert not page.exception
     assert not PgDocuments(db, transport.id).list_documents()

@@ -1,11 +1,11 @@
 from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from hashlib import sha256
-from uuid import UUID
+from uuid import UUID, uuid5
 
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
-from psycopg import Error
+from psycopg import Connection, Error
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -25,7 +25,16 @@ from tenderpilot.infrastructure.workflows import postgres_workflows
 
 class Workspace(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
-    business_id: UUID
+    configured_id: UUID = Field(validation_alias="BUSINESS_ID")
+    tenderpilot_demo: bool = False
+
+    @property
+    def business_id(self) -> UUID:
+        return (
+            uuid5(self.configured_id, "fictional-demo")
+            if self.tenderpilot_demo
+            else self.configured_id
+        )
 
 
 class StorageUnavailableError(Exception):
@@ -66,14 +75,16 @@ def embedding_provider(settings: DocumentSettings) -> OpenAIEmbeddings | None:
 
 
 @contextmanager
-def document_library() -> Generator[Library]:
+def document_library(connection: Connection | None = None) -> Generator[Library]:
     settings = DocumentSettings()
-    business_id = Workspace().business_id
-    embeddings = embedding_provider(settings)
+    workspace = Workspace()
+    embeddings = None if workspace.tenderpilot_demo else embedding_provider(settings)
     try:
-        with connect(DatabaseSettings()) as connection:
+        with (
+            nullcontext(connection) if connection is not None else connect(DatabaseSettings())
+        ) as db:
             yield Library(
-                PgDocuments(connection, business_id),
+                PgDocuments(db, workspace.business_id),
                 settings.documents,
                 validate,
                 partial(extract, ocr=tesseract if settings.enable_ocr else None),
@@ -84,7 +95,12 @@ def document_library() -> Generator[Library]:
 
 
 @contextmanager
-def orchestration(model: str, authorize: Callable[[UUID, UUID], bool]) -> Generator[Workflows]:
+def orchestration(
+    model: str,
+    authorize: Callable[[UUID, UUID], bool],
+    *,
+    source: Callable[[UUID], list[UUID]] | None = None,
+) -> Generator[Workflows]:
     key = DocumentSettings().openai_api_key
     if not key or not key.get_secret_value():
         raise StorageUnavailableError
@@ -94,6 +110,7 @@ def orchestration(model: str, authorize: Callable[[UUID, UUID], bool]) -> Genera
         Workspace().business_id,
         ChatReasoning(chat),
         authorize=authorize,
+        source=source,
         embeddings=embedding_provider(DocumentSettings()),
     ) as service:
         yield service
