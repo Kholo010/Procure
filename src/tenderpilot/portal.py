@@ -5,7 +5,6 @@ import re
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import timedelta
 from hashlib import sha256
 from io import BytesIO
 from typing import TYPE_CHECKING, Any
@@ -21,6 +20,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from tenderpilot import bootstrap as b
 from tenderpilot import corrections
+from tenderpilot.agents import evaluation
 from tenderpilot.agents import operations as ops
 from tenderpilot.agents.contracts import Limits
 from tenderpilot.agents.workflows import Reply, Workflows
@@ -144,13 +144,17 @@ def _catalogue(*, include_applied: bool = False) -> list[Opportunity]:
                 checks.append((req, status, citation))
             required = [r for r in facts.requirements if r.mandatory]
             passed = sum(str(r.id) in facts.verified for r in required)
+            missing = evaluation.outstanding(repo, company, facts) if company else facts.missing
             eligibility = (
                 "Closed"
                 if tender.status != m.OpportunityStatus.OPEN or tender.closes_at <= m.now()
                 else "Ineligible"
                 if facts.disqualified
+                else "Insufficient information"
+                if "requirements_unknown" in missing
+                and not (tender.eligibility_criteria or tender.mandatory_requirements)
                 else "Needs review"
-                if facts.missing
+                if missing
                 else "Eligible"
             )
             results.append(
@@ -265,14 +269,11 @@ def deny(_business: UUID, _actor: UUID) -> bool:
 
 
 @contextmanager
-def engine(actor: UUID | None = None, source_ids: list[UUID] | None = None) -> Generator[Workflows]:
+def engine(actor: UUID | None = None) -> Generator[Workflows]:
     workspace = b.Workspace()
 
     def authorize(company: UUID, user: UUID) -> bool:
         return company == workspace.business_id and user == actor
-
-    def source(_owner: UUID) -> list[UUID]:
-        return source_ids or []
 
     if workspace.tenderpilot_demo:
         with postgres_workflows(
@@ -280,16 +281,13 @@ def engine(actor: UUID | None = None, source_ids: list[UUID] | None = None) -> G
             workspace.business_id,
             DemoReasoning(),
             authorize=authorize,
-            source=source if source_ids is not None else None,
         ) as api:
             yield api
     else:
         model = b.DraftSettings().tenderpilot_chat_model
         if not model:
             raise b.StorageUnavailableError
-        with b.orchestration(
-            model, authorize, source=source if source_ids is not None else None
-        ) as api:
+        with b.orchestration(model, authorize) as api:
             yield api
 
 
@@ -297,7 +295,6 @@ def start(
     objective: str, request_id: UUID, target: UUID | None = None, *, simulate: bool = False
 ) -> dict[str, Any]:
     text = objective.lower()
-    ids = None
     if not target and any(word in text for word in ("prepare", "draft", "evaluate", "simulate")):
         options = _catalogue(include_applied="highest" not in text)
         selected = next((item for item in options if item.tender.reference.lower() in text), None)
@@ -313,17 +310,7 @@ def start(
         if not selected:
             raise LookupError
         target = selected.tender.id
-    if not target and ("30 days" in text or "transport" in text):
-        ids = [
-            i.tender.id
-            for i in catalogue()
-            if ("30 days" not in text or i.tender.closes_at <= m.now() + timedelta(days=30))
-            and (
-                "transport" not in text
-                or "transport" in f"{i.tender.title} {i.tender.industry}".lower()
-            )
-        ]
-    with engine(source_ids=ids) as api:
+    with engine() as api:
         return api.start(
             objective,
             workflow_id=request_id,
@@ -601,6 +588,10 @@ def recommendation(item: Opportunity) -> str:
         return "This notice is closed. Check the issuer's notice for any changes."
     if item.eligibility == "Ineligible":
         return "A mandatory assessment is negative. Review the evidence before proceeding."
+    if item.eligibility == "Insufficient information":
+        return (
+            "Verify the source notice and record its full mandatory requirements before proceeding."
+        )
     if item.eligibility == "Needs review":
         return "Check unresolved requirements and supply current evidence before approval."
     return "Mandatory checks are supported. Confirm capacity and pricing before drafting."

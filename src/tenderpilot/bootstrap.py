@@ -1,8 +1,11 @@
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, nullcontext
+from datetime import timedelta
 from functools import partial
 from hashlib import sha256
+from typing import Literal
 from uuid import UUID, uuid5
+from zoneinfo import ZoneInfo
 
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 from psycopg import Connection, Error
@@ -11,6 +14,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from tenderpilot.agents.contracts import ChatReasoning, Limits
 from tenderpilot.agents.workflows import Workflows
+from tenderpilot.application.discovery import Refresh, SearchLimits, SearchResult, search
 from tenderpilot.application.documents import IndexUnavailableError, Library, PipelineOptions
 from tenderpilot.application.repositories import Repository
 from tenderpilot.domain import models as m
@@ -20,11 +24,26 @@ from tenderpilot.infrastructure.document_store import PgDocuments
 from tenderpilot.infrastructure.extraction import extract, tesseract, validate
 from tenderpilot.infrastructure.inbox import SimulatedInbox
 from tenderpilot.infrastructure.repositories import PostgresRepository
+from tenderpilot.infrastructure.tender_sources import EskomSource, TransnetSource, TreasurySource
 from tenderpilot.infrastructure.workflows import postgres_workflows
 
 
 class Workspace(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
+    tender_source: Literal["catalogue", "treasury", "eskom", "transnet"] = "catalogue"
+    discovery_pages: int = Field(default=3, ge=1, le=20)
+    discovery_days: int = Field(default=14, ge=1, le=90)
+
+    def refresh(self, owner: UUID) -> SearchResult:
+        if self.tenderpilot_demo or owner != self.business_id or self.tender_source == "catalogue":
+            raise PermissionError
+        end = m.now().astimezone(ZoneInfo("Africa/Johannesburg")).date()
+        adapter = {"treasury": TreasurySource, "eskom": EskomSource, "transnet": TransnetSource}[
+            self.tender_source
+        ]
+        source = adapter(end - timedelta(days=self.discovery_days), end)
+        return search(owner, [source], SearchLimits(pages=self.discovery_pages))
+
     configured_id: UUID = Field(validation_alias="BUSINESS_ID")
     tenderpilot_demo: bool = False
 
@@ -99,11 +118,14 @@ def orchestration(
     model: str,
     authorize: Callable[[UUID, UUID], bool],
     *,
-    source: Callable[[UUID], list[UUID]] | None = None,
+    source: Refresh | None = None,
 ) -> Generator[Workflows]:
     key = DocumentSettings().openai_api_key
     if not key or not key.get_secret_value():
         raise StorageUnavailableError
+    workspace = Workspace()
+    if source is None and not workspace.tenderpilot_demo and workspace.tender_source != "catalogue":
+        source = workspace.refresh
     chat = ChatOpenAI(model=model, api_key=key, max_retries=0, timeout=45)
     with postgres_workflows(
         DatabaseSettings(),

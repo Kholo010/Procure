@@ -139,6 +139,17 @@ def details(view: portal.Snapshot, run: m.AgentExecution) -> None:
     st.caption(f"Retry attempts · {sum(state.get('retries', {}).values())}")
     for failure in state.get("errors", []):
         st.text(f"{failure['action']} · {failure['kind']} · attempt {failure['attempt']}")
+    for key, report in state.get("assessments", {}).items():
+        st.text(f"Tender {key} · {report['eligibility'].replace('_', ' ')}")
+        st.text(report.get("summary", report["fit"]))
+        if report.get("relevance") is not None:
+            st.text(f"Model relevance · {report['relevance']}%")
+        for field in report.get("capabilities", []):
+            st.text(f"Relevant capability · {field}")
+        for citation in report.get("citations", []):
+            st.text(f"Source · {citation}")
+        for blocker in report.get("blockers", []):
+            st.text(f"Blocker · {blocker}")
     for gap in state.get("missing", []):
         st.text(f"Outstanding · {gap}")
 

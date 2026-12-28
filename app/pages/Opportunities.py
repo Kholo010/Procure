@@ -53,7 +53,7 @@ def filters(items: list[portal.Opportunity], saved: set[UUID]) -> list[portal.Op
         "Eligible": sum(i.eligibility == "Eligible" for i in items),
         "Potential": sum(i.eligibility == "Needs review" for i in items),
     }
-    for status in ("Closed", "Ineligible"):
+    for status in ("Closed", "Ineligible", "Insufficient information"):
         count = sum(i.eligibility == status for i in items)
         if count:
             groups[status] = count
@@ -225,7 +225,7 @@ def overview(item: portal.Opportunity) -> None:
         ),
         (
             "Location",
-            t.province or "Not specified",
+            t.location or t.province or "Not specified",
             "M12 22Q4 14 4 9a8 8 0 1 1 16 0Q20 14 12 22M15 9a3 3 0 1 1-6 0 3 3 0 1 1 6 0",
         ),
         (
@@ -240,6 +240,12 @@ def overview(item: portal.Opportunity) -> None:
     )
     st.html(f'<div class="op-facts">{html}</div>')
     st.subheader("Description")
+    if t.description:
+        st.text(t.description)
+    if t.published_at:
+        st.caption(f"Published {ui.stamp(t.published_at)} SAST")
+    if t.ocid:
+        st.caption("Treasury OCDS notice · Confirm bid status and amendments with the issuer.")
     documents = sorted(
         {
             category.value
@@ -259,6 +265,15 @@ def overview(item: portal.Opportunity) -> None:
         {escape(portal.recommendation(item))}</div></div>""")
 
 
+def notice_actions(t: m.TenderOpportunity) -> None:
+    if t.submission_instructions:
+        st.text(t.submission_instructions)
+    for index, url in enumerate(t.document_urls, 1):
+        st.text(f"Source attachment {index} · {url}")
+    if st.button("Evaluate opportunity", key=f"evaluate-{t.id}"):
+        ui.launch("Evaluate this tender", t.id)
+
+
 def detail(item: portal.Opportunity, *, saved: bool) -> None:
     t = item.tender
     blocked = item.eligibility in {"Closed", "Ineligible"}
@@ -275,6 +290,12 @@ def detail(item: portal.Opportunity, *, saved: bool) -> None:
     with info:
         overview(item)
     with requirements:
+        if t.eligibility_criteria:
+            st.text(f"Published criteria · {t.eligibility_criteria}")
+        for description in t.mandatory_requirements:
+            st.text(f"Published mandatory · {description}")
+        for description in t.optional_requirements:
+            st.text(f"Published optional · {description}")
         if not item.requirements:
             st.info("No requirements recorded.")
         for req, status, citation in item.requirements:
@@ -293,6 +314,7 @@ def detail(item: portal.Opportunity, *, saved: bool) -> None:
             st.text(f"{req.description} · {status}")
             st.text(citation)
     with actions:
+        notice_actions(t)
         st.text(f"Closes {ui.stamp(t.closes_at)} SAST")
         st.caption("Simulation requires separate draft and submission approvals. Simulation only.")
         if st.button(

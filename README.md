@@ -6,6 +6,55 @@ The Streamlit workspace and LangGraph API support opportunity evaluation, draft 
 human approval, simulated submission and response follow-up. A separate worker monitors
 the simulated inbox. The project will never submit a real tender.
 
+## Discover and evaluate opportunities
+
+Complete local setup below, run migration 010 with the migration command and save a
+business profile. The default `TENDER_SOURCE=catalogue` keeps discovery offline.
+Demo mode always uses its own fictional workspace. For live read-only discovery,
+set the following in your private `.env` and restart Streamlit.
+
+```dotenv
+TENDERPILOT_DEMO=false
+TENDER_SOURCE=treasury
+DISCOVERY_DAYS=14
+DISCOVERY_PAGES=3
+```
+
+Run `uv run python -m tenderpilot.discover` to import notices without an OpenAI key.
+The command reports the distinct notice count, source errors and page limits. Repeating
+an import retains the same tender IDs. A source selection affects new imports. It does
+not delete previous catalogue entries. To use the agent, configure the chat model and
+key as described below. Choose **Opportunities → Discover New Tenders** to refresh
+and assess a bounded batch. Choose **Actions → Evaluate opportunity** for a specific
+tender. Read the model's fit, relevance, blockers and citations in **Agent Activity →
+View Details**. The Opportunities list retains its separate deterministic ranking.
+
+### Public provider coverage
+
+| Setting | Coverage |
+| --- | --- |
+| `treasury` | National Treasury's public [OCDS release API](https://ocds-api.etenders.gov.za/index.html), subject to its [publication policy](https://data.etenders.gov.za/Home/LearnMore) |
+| `eskom` | Treasury notices with buyer names beginning with Eskom |
+| `transnet` | Treasury notices with buyer names beginning with Transnet |
+
+The provider filters run locally after pagination. A limited window can miss notices.
+The [Eskom tendering guide](https://www.eskom.co.za/wp-content/uploads/2026/03/eTendering-External-User-Guide-Final.pdf#page=3)
+and [Transnet procurement page](https://www.transnet.net/TransnetTenders) describe
+issuer channels. Separate public listing APIs for these portals have not been verified.
+There is no portal scraping, supplier login, CAPTCHA automation or live submission.
+
+Blank status, zero value, missing location, sparse criteria and notices about award
+or amendment activity can occur in the feed. Check the issuer's original notice, all
+attachments, bid status and amendments before relying on a result. The default graph
+evaluates notice fields, reviewed requirements and verified business evidence.
+Attachment reading is an explicit tool operation. Incomplete or ambiguous evidence
+needs human review. Model suggestions never create verified assessments.
+
+For repeatable offline evaluation, run
+`uv run pytest --no-cov tests/unit/test_discovery.py tests/unit/test_workflows.py`.
+The [four-case dataset](tests/evaluations/opportunities.json) pairs fictional notices
+with a passenger transport profile, simulated evidence and expected shortlist decisions.
+
 ## Local setup
 
 Run commands from the repository root. Install uv and Docker with Compose v2 or newer.
@@ -204,9 +253,8 @@ capabilities, requirements and selected evidence excerpts to OpenAI. Use synthet
 With embeddings disabled, the draft can still cite existing assessment references and
 explicitly requested profile fields. Semantic retrieval requires embeddings.
 
-The current catalogue, requirements, verified documents and eligibility assessments must
-already exist. Uploading a file never verifies it. The application does not automatically
-import tender notices or certify business documents. See the
+Drafting requires reviewed requirements, current evidence and recorded assessments.
+Importing a notice or uploading a document cannot certify compliance. See the
 [synthetic end-to-end example](tests/integration/test_application_package.py) for record setup.
 
 Choose a saved version under **Validation history** to review each requirement and download
@@ -242,8 +290,7 @@ with orchestration(
 
 Set TENDERPILOT_CHAT_MODEL in the shell and OPENAI_API_KEY in the private .env file.
 Live reasoning sends the objective and selected business and tender fields to OpenAI.
-The chat model can run independently of ENABLE_EMBEDDINGS. Save a profile first. Discovery uses existing
-catalogue rows. No procurement websites are contacted.
+The chat model can run independently of ENABLE_EMBEDDINGS. Save a profile first. Discovery defaults to the saved catalogue. The public feed is opt-in.
 
 Use `api.start("Evaluate this tender", tender_id=...)` or
 `api.start("Prepare an application", tender_id=...)` with a UUID from that company.

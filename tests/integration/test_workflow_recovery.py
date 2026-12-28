@@ -1,3 +1,4 @@
+import json
 import os
 from typing import Any
 from unittest.mock import Mock
@@ -5,9 +6,12 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from tenderpilot import discover
 from tenderpilot.agents.contracts import Route
 from tenderpilot.agents.operations import PolicyError
 from tenderpilot.agents.workflows import DemoRestartError, Reply, Scenario
+from tenderpilot.application.discovery import FixtureSource, SearchLimits, persist, search
+from tenderpilot.bootstrap import Workspace
 from tenderpilot.domain import models as m
 from tenderpilot.infrastructure.database import DatabaseSettings, connect
 from tenderpilot.infrastructure.migrate import migrate
@@ -170,6 +174,67 @@ def test_crash_recovery(
         assert final["calls"] == 2
     with connect(settings) as db:
         repo = PostgresRepository(db, transport.id)
-        assert (
-            len(repo.find(m.AgentEvent, execution_id=str(key), tool_name="open_opportunities")) == 1
+        assert len(repo.find(m.AgentEvent, execution_id=str(key), tool_name="search_tenders")) == 1
+
+
+def test_discovery_replay_and_amendment(transport: m.BusinessProfile, reasoner: Mock) -> None:
+    owner = transport.id
+    settings = DatabaseSettings()
+    with connect(settings) as db:
+        migrate(db)
+        PostgresRepository(db, owner).add(transport)
+    batch = search(owner, [FixtureSource(m.now().date())], SearchLimits())
+    with postgres_workflows(
+        settings, owner, reasoner, authorize=lambda _a, _b: False, source=lambda _id: batch
+    ) as api:
+        state = api.start("Find tenders")
+        assert len(state["assessments"]) == 4
+        assert set(state["selected"]) == {
+            str(item.id) for item in batch.items if item.eligibility_criteria
+        }
+        assert all(row["eligibility"] != "eligible" for row in state["assessments"].values())
+        waiting = api.start("Prepare an application", tender_id=batch.items[0].id)
+        assert waiting["task"] == "input"
+        assert not waiting["drafts"]
+    with connect(settings) as db:
+        repo = PostgresRepository(db, owner)
+        persist(repo, batch)
+        assert len(repo.find(m.TenderOpportunity)) == 4
+        original = batch.items[0]
+        assert repo.get(m.TenderOpportunity, original.id) == original
+        assert PostgresRepository(db, uuid4()).get(m.TenderOpportunity, original.id) is None
+        changed = original.model_copy(
+            update={"release_date": m.now(), "status": m.OpportunityStatus.CANCELLED}
         )
+        amendment = batch.model_copy(update={"items": (changed,)})
+        persist(repo, amendment)
+        persist(repo, amendment)
+        persist(repo, batch)
+        current = repo.get(m.TenderOpportunity, original.id)
+        assert current
+        assert current.version == 2
+        assert current.status == m.OpportunityStatus.CANCELLED
+
+
+def test_import_without_model(
+    transport: m.BusinessProfile,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("BUSINESS_ID", str(transport.id))
+    monkeypatch.setenv("TENDER_SOURCE", "treasury")
+    monkeypatch.setattr(
+        Workspace,
+        "refresh",
+        lambda _self, owner: search(owner, [FixtureSource(m.now().date())], SearchLimits()),
+    )
+    with connect(DatabaseSettings()) as db:
+        migrate(db)
+        PostgresRepository(db, transport.id).add(transport)
+    discover.main()
+    assert json.loads(capsys.readouterr().out)["distinct_notices"] == 4
+    with connect(DatabaseSettings()) as db:
+        assert len(PostgresRepository(db, transport.id).find(m.TenderOpportunity)) == 4
+    monkeypatch.setenv("TENDERPILOT_DEMO", "true")
+    with pytest.raises(SystemExit, match="disable demo"):
+        discover.main()
