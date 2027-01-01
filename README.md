@@ -29,6 +29,20 @@ and assess a bounded batch. Choose **Actions → Evaluate opportunity** for a sp
 tender. Read the model's fit, relevance, blockers and citations in **Agent Activity →
 View Details**. The Opportunities list retains its separate deterministic ranking.
 
+### Find and prepare the best qualifying application
+
+Enter this request on the dashboard in demo mode or with a configured live supervisor.
+
+> Find passenger transport tenders in Gauteng and Limpopo that my business qualifies for. Evaluate the requirements and prepare an application for the most suitable opportunity.
+
+The agent checks both provinces, skips tenders with existing applications and evaluates
+the bounded candidate set. Only suitable, eligible matches can become a draft.
+**Agent Activity → View Details** shows the planned stages, scope, completed steps
+and selection reason. **Applications** holds the editable package. The workflow pauses
+for human review. Approval completes this drafting request without submitting anything.
+If no candidate qualifies, the dashboard explains the outcome and no draft is created.
+To view matches without drafting, use just the first sentence.
+
 ### Public provider coverage
 
 | Setting | Coverage |
@@ -456,3 +470,53 @@ uv run ty check
 See [architecture](docs/ARCHITECTURE.md) for the planned workflow and [engineering
 guidance](AGENTS.md) for safety rules. Keep local staging files under data/uploads and generated
 packages under data/packages. Both paths are ignored by Git.
+
+## Observability and evaluation
+
+Apply migration 011 before collecting workflow counters. The report is scoped to the
+current workspace, including its demo setting. No cloud account is needed.
+
+```sh
+uv run --locked python -m tenderpilot.infrastructure.migrate
+uv run --locked python -m tenderpilot.metrics
+```
+
+The JSON report covers completion, duration, logical tool success, recovery, retries,
+human escalation, prevented duplicate submissions and known chat usage. Rates are
+fractions. Empty denominators and unavailable costs produce null. Historical workflows
+retain their original events. New usage counters begin after migration.
+
+LangSmith export defaults to off. Only enable it in a workspace approved for sharing
+operational metadata. Use a private `.env` with `LANGSMITH_TRACING=true`, a valid
+`LANGSMITH_API_KEY` and a non-sensitive `LANGSMITH_PROJECT`. Restart the app and
+monitor after changes. Missing credentials disable export. Graph state, prompts, model
+outputs, filenames, business IDs, evidence and exception messages are excluded.
+Raw framework tracing stays disabled. Keep other automatic tracing integrations off.
+
+Set `LLM_PRICES` to a JSON object mapping exact model names from usage metadata
+to verified `input_usd` and `output_usd` numbers per million tokens. Leave it at
+`{}` when pricing is unknown. Estimates cover supported chat calls only.
+
+### Reproduce the checks
+
+```sh
+uv run --locked ruff format --check .
+uv run --locked ruff check .
+uv run --locked ty check
+uv run --locked pytest -q -rs
+uv run --locked pytest tests/evaluations -q -s --no-cov
+```
+
+The [CI workflow](.github/workflows/ci.yml) creates a disposable Compose database,
+runs migrations and enables `RUN_DB_TESTS=1` for integration and end-to-end checks.
+Use an isolated database for this mode. Tests write synthetic rows and exercise
+migration failure paths. No remote LLM, procurement feed or LangSmith account is
+required. The separate command below sends three synthetic prompts to the configured
+OpenAI model and can incur charges. It runs outside CI.
+
+```sh
+LANGSMITH_TRACING=false uv run --locked python -m evaluations.live --live
+```
+
+See the [evaluation methodology and measured results](docs/EVALUATION.md) and
+[observability architecture](docs/ARCHITECTURE.md#observability-and-evaluation).

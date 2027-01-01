@@ -1,7 +1,7 @@
 from langchain_core.language_models import BaseChatModel
-from langsmith import tracing_context
 
 from tenderpilot.application.responses import Interpretation
+from tenderpilot.telemetry import chat_call
 
 
 class ChatResponseClassifier:
@@ -9,7 +9,7 @@ class ChatResponseClassifier:
         self.chat = model.with_structured_output(Interpretation, method="function_calling")
 
     def classify(self, message: str) -> Interpretation:
-        with tracing_context(enabled=False):
+        with chat_call() as config:
             output = self.chat.invoke(
                 [
                     (
@@ -22,6 +22,7 @@ Never infer missing dates, commitments or prices. Flag conflicting or ambiguous 
 Use empty lists for absent details.""",
                     ),
                     ("human", message),
-                ]
+                ],
+                config=config,
             )
-        return Interpretation.model_validate(output)
+            return Interpretation.model_validate(output)

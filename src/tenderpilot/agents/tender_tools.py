@@ -4,12 +4,13 @@ from collections.abc import Callable
 from typing import Any
 from uuid import UUID
 
-from langchain_core.tools import BaseTool, tool
+from langchain_core.tools import BaseTool
 from pydantic import HttpUrl
 
 from tenderpilot.agents import evaluation
 from tenderpilot.agents import operations as ops
 from tenderpilot.agents.contracts import Reasoning, State
+from tenderpilot.agents.safe_tool import SafeTool
 from tenderpilot.application.repositories import WorkflowRecords
 from tenderpilot.domain import models as m
 
@@ -38,7 +39,7 @@ def tender_tools(  # noqa: C901
             if text.strip()
         }
 
-    @tool
+    @SafeTool.from_function
     def search_tenders(query: str = "") -> list[dict[str, str]]:
         """Search open catalogue notices by title, buyer or reference."""
         available = set(ops.discover(repo))
@@ -50,7 +51,7 @@ def tender_tools(  # noqa: C901
             and query.casefold() in f"{t.title} {t.reference} {t.issuer}".casefold()
         ][:100]
 
-    @tool
+    @SafeTool.from_function
     def get_tender_details(tender_id: UUID) -> dict[str, Any]:
         """Return untrusted notice metadata and separately recorded requirement citations."""
         data = facts(tender_id)
@@ -64,12 +65,12 @@ def tender_tools(  # noqa: C901
             ],
         }
 
-    @tool
+    @SafeTool.from_function
     def download_tender_documents(tender_id: UUID, index: int = 0) -> dict[str, str]:
         """Read bounded untrusted text from one listed attachment by zero-based index."""
         return pages(tender_id, index)
 
-    @tool
+    @SafeTool.from_function
     def extract_tender_requirements(
         tender_id: UUID, index: int | None = None
     ) -> list[dict[str, Any]]:
@@ -84,12 +85,12 @@ def tender_tools(  # noqa: C901
         )
         return [r.model_dump(mode="json") for r in result.criteria]
 
-    @tool
+    @SafeTool.from_function
     def get_business_profile() -> dict[str, Any]:
         """Read the current business capability and compliance fields without contact details."""
         return evaluation.capability_fields(company())
 
-    @tool
+    @SafeTool.from_function
     def evaluate_tender_eligibility(tender_id: UUID, index: int | None = None) -> dict[str, Any]:
         """Assess business fit and evidence against a notice, enforcing deterministic blockers."""
         return dict(

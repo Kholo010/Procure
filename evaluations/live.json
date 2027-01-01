@@ -1,0 +1,5 @@
+[
+  {"title":"Employee bus shuttle","notice":"The bidder must provide passenger liability insurance.","mandatory":true},
+  {"title":"Route planning","notice":"A sample route map is optional.","mandatory":false},
+  {"title":"Clinic transport","notice":"Local registration may be requested after clarification.","mandatory":null}
+]

@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from time import perf_counter
 from typing import Any, Literal, cast
 from uuid import UUID
@@ -23,8 +24,10 @@ from tenderpilot.agents import operations as ops
 from tenderpilot.agents.contracts import Action, Reasoning, Results, Route, State
 from tenderpilot.agents.policy import failure, permitted, route
 from tenderpilot.application.discovery import Refresh, SearchResult, persist
+from tenderpilot.application.objectives import SearchConstraints
 from tenderpilot.application.repositories import WorkflowRecords, WriteConflictError
 from tenderpilot.domain import models as m
+from tenderpilot.telemetry import event, span
 
 type Authorize = Callable[[UUID, UUID], bool]
 type Sessions = submission.Sessions
@@ -41,6 +44,7 @@ POLICY = RetryPolicy(
 )
 TOOLS = {
     "discover": "search_tenders",
+    "rank": "rank_eligible_tenders",
     "documents": "missing_categories",
     "evaluate": "evaluate_tender_eligibility",
     "prepare": "prepare_and_validate_package",
@@ -118,23 +122,29 @@ def diagnostics(action: str, key: str, attempt: int) -> dict[str, Any]:
 
 
 class Nodes:
-    def __init__(
+    def __init__(  # noqa: PLR0913
         self,
         sessions: Sessions,
         brain: Reasoning,
         authorize: Authorize,
         source: Refresh | None,
         submitter: submission.TenderSubmissionService,
+        *,
+        tender_lock: Callable[[str], AbstractContextManager[Any]],
     ) -> None:
+        self.tender_lock = tender_lock
         self.submission = submitter
         self.source = source
         self.sessions = sessions
         self.brain = brain
         self.authorize = authorize
 
+    @span("supervisor")
     def supervisor(self, state: State, runtime: Runtime) -> dict[str, Any]:
         start = perf_counter()
         attempt = attempt_number(runtime)
+        if attempt > 1:
+            event("retry")
         summary = "Execution bound reached"
         if state["steps"] >= state["limits"]["steps"]:
             result = failure(state, "step_budget")
@@ -144,6 +154,8 @@ class Nodes:
                     key: state.get(key)
                     for key in (
                         "objective",
+                        "constraints",
+                        "execution_plan",
                         "steps",
                         "task",
                         "pending_approvals",
@@ -181,6 +193,9 @@ class Nodes:
                 if result["status"] == "failed":
                     result.update(status="waiting", task="failure")
                 summary = "Supervisor decision rejected"
+        event(result["task"], failed=bool(result.get("errors")))
+        if attempt > 1 or result.get("errors"):
+            event("recovery", failed=bool(result.get("errors")))
         meta = diagnostics("supervisor", f"{state['steps']}:supervisor", attempt)
         result["errors"] = meta["errors"] + result.get("errors", [])
         result["retries"] = meta["retries"]
@@ -219,15 +234,22 @@ class Nodes:
             errors.append(
                 {"kind": "transient", "action": "discover", "attempt": 1, "fallback": "catalogue"}
             )
-        catalogue = ops.discover(repo, state["objective"])
+        catalogue = ops.discover(
+            repo, SearchConstraints.model_validate(state.get("constraints", {}))
+        )
         if errors and not catalogue and any(e["kind"] == "transient" for e in errors):
             raise TimeoutError
         if not catalogue and any(e["kind"] == "permission" for e in errors):
             raise PermissionError
         if ids is not None:
             catalogue = [item for item in catalogue if item in ids]
-        limit = max(1, state["limits"]["tools"] - state["calls"] - 1)
-        return {"discovered": catalogue[:limit], "errors": errors}
+        reserve = 3 if state["goal"] == "ranked_draft" else 1
+        limit = max(1, state["limits"]["tools"] - state["calls"] - reserve)
+        return {
+            "discovered": catalogue[:limit],
+            "candidate_count": len(catalogue),
+            "errors": errors,
+        }
 
     def execute(self, repo: WorkflowRecords, state: State) -> dict[str, Any]:
         match state["task"]:
@@ -241,7 +263,11 @@ class Nodes:
                         state["candidate"]: evaluation.evaluate(repo, state, self.brain)
                     }
                 }
+            case Action.RANK:
+                return evaluation.rank(repo, state)
             case Action.PREPARE:
+                if state["goal"] == "ranked_draft" and not state.get("application_version"):
+                    ops.require(evaluation.still_eligible(repo, state, state["target"]))
                 return optimizer.prepare(repo, state, self.brain)
             case Action.MONITOR:
                 return ops.monitor(repo, state)
@@ -249,9 +275,20 @@ class Nodes:
                 raise ops.PolicyError
 
     def work(self, state: State, runtime: Runtime) -> dict[str, Any]:
+        with span("worker") as worker, span(state["task"], "tool") as tool:
+            result = self.perform(state, runtime)
+            failed = any(status != "ok" for status in result["tool_results"].values())
+            worker.failed = tool.failed = failed
+            if result["errors"]:
+                event("recovery", failed=failed)
+            return result
+
+    def perform(self, state: State, runtime: Runtime) -> dict[str, Any]:
         action = state["task"]
         key = f"{state['steps']}:{action}:{state.get('candidate', '')}"
         attempt = attempt_number(runtime)
+        if attempt > 1:
+            event("retry")
         meta = diagnostics(action, key, attempt)
         start = perf_counter()
         try:
@@ -262,7 +299,15 @@ class Nodes:
                     ops.require(
                         self.submission.submit(state)["submissions"] == submitted["submissions"]
                     )
-            with self.sessions() as repo:
+            dynamic = (
+                action == Action.PREPARE
+                and state["goal"] == "ranked_draft"
+                and not state.get("application_version")
+            )
+            with (
+                self.tender_lock(state["target"]) if dynamic else nullcontext(),
+                self.sessions() as repo,
+            ):
                 update = submitted or self.execute(repo, state)
                 meta["errors"].extend(update.pop("errors", []))
                 if action == Action.PREPARE and not update["ready"]:
@@ -287,6 +332,7 @@ class Nodes:
             return {**meta, "calls": attempt, "tool_results": {key: kind}}
         return {**update, **meta, "calls": attempt, "tool_results": {key: "ok"}}
 
+    @span("interrupt")
     def escalate(self, state: State) -> dict[str, Any]:
         start = perf_counter()
         with self.sessions() as repo:
@@ -360,6 +406,8 @@ def shortlist(state: State) -> dict[str, Any]:
         "eligible",
         "potentially_eligible",
     }
+    if state.get("constraints", {}).get("eligible_only"):
+        selected = selected and result["eligibility"] == "eligible"
     return {"assessments": {key: {**result, "shortlisted": selected}}}
 
 
@@ -405,7 +453,10 @@ def join(state: State) -> dict[str, Any]:
                 or assessment["fit"] == "uncertain"
             ):
                 result.update(status="waiting", task="input")
-        if state["goal"] in {"prepare", "simulate"} and state["completed"].count("evaluate") == 0:
+        if (
+            state["goal"] in {"prepare", "simulate", "ranked_draft"}
+            and state["completed"].count("evaluate") == 0
+        ):
             blockers = [
                 reason
                 for demo, reason in [
@@ -416,6 +467,9 @@ def join(state: State) -> dict[str, Any]:
             ]
             if blockers:
                 result.update(status="waiting", task="input", blockers=blockers)
+        if state["goal"] == "ranked_draft" and state["target"]:
+            result["missing"] = state["assessments"][state["target"]]["missing"]
+            return result
         result["selected"] = [
             key
             for key in state["discovered"]
@@ -436,6 +490,7 @@ def build_graph(  # noqa: PLR0913
     source: Refresh | None = None,
     *,
     submitter: submission.TenderSubmissionService | None = None,
+    tender_lock: Callable[[str], AbstractContextManager[Any]] = lambda _: nullcontext(),
 ) -> CompiledStateGraph:
     nodes = Nodes(
         sessions,
@@ -443,6 +498,7 @@ def build_graph(  # noqa: PLR0913
         authorize,
         source,
         submitter or submission.SimulatedTenderSubmissionService(sessions, authorize),
+        tender_lock=tender_lock,
     )
     # LangGraph's TypedDictLike protocol is not recognized by ty for total=False schemas.
     schema = cast("type[Any]", State)

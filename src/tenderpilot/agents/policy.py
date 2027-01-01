@@ -7,20 +7,32 @@ from tenderpilot.domain.models import Category
 MAX_REPEATS = 2
 
 
+def selection_step(s: State) -> Action:
+    if Action.DISCOVER not in s["completed"]:
+        return Action.DISCOVER
+    if set(s["discovered"]) - s["assessments"].keys():
+        return Action.EVALUATE
+    return Action.FINISH if Action.RANK in s["completed"] else Action.RANK
+
+
 def options(s: State, goal: Goal) -> set[Action]:  # noqa: PLR0911
     allowed = {Action.STOP}
     done = s["completed"]
-    if goal == Goal.UNSUPPORTED:
+    if goal == Goal.UNSUPPORTED or (
+        goal == Goal.RANKED_DRAFT and not s.get("constraints", {}).get("ranked_draft")
+    ):
         return allowed
     if goal == Goal.GAPS:
         return allowed | ({Action.FINISH} if Action.DOCUMENTS in done else {Action.DOCUMENTS})
+    if goal == Goal.RANKED_DRAFT and not s["target"]:
+        return allowed | {selection_step(s)}
     if goal == Goal.FIND:
         if Action.DISCOVER not in done and not s["discovered"]:
             return allowed | {Action.DISCOVER}
         remaining = set(s["discovered"]) - s["assessments"].keys()
         if remaining:
             allowed.add(Action.EVALUATE)
-        if not remaining or s["selected"]:
+        if not remaining or (s["selected"] and not s.get("constraints", {}).get("eligible_only")):
             allowed.add(Action.FINISH)
         return allowed
     if not s["target"] or (goal == Goal.SIMULATE and not s["simulate"]):
@@ -44,7 +56,7 @@ def application_options(s: State, goal: Goal) -> set[Action]:  # noqa: PLR0911
     if s["drafts"] and not s.get("ready"):
         return {Action.INPUT}
     if s["drafts"]:
-        return {Action.FINISH} if goal == Goal.PREPARE else set()
+        return {Action.FINISH} if goal in {Goal.PREPARE, Goal.RANKED_DRAFT} else set()
     allowed = set()
     if Action.DOCUMENTS not in s["completed"]:
         allowed.add(Action.DOCUMENTS)
@@ -54,7 +66,8 @@ def application_options(s: State, goal: Goal) -> set[Action]:  # noqa: PLR0911
     if result["fit"] == "unsuitable" or result["eligibility"] in {"closed", "ineligible"}:
         return set()
     if (
-        result["fit"] == "uncertain"
+        (goal == Goal.RANKED_DRAFT and result["eligibility"] != "eligible")
+        or result["fit"] == "uncertain"
         or "requirements_unknown" in result["missing"]
         or any(key.startswith("review/") for key in result["missing"])
     ):
@@ -73,10 +86,18 @@ def route(s: State, decision: Route) -> dict[str, Any]:
     require(action in options(s, goal) and decision.plan[0] == action)
     allowed_plan = {
         Goal.FIND: {Action.DISCOVER, Action.EVALUATE},
+        Goal.RANKED_DRAFT: {
+            Action.DISCOVER,
+            Action.EVALUATE,
+            Action.RANK,
+            Action.INPUT,
+            Action.PREPARE,
+            Action.DOCUMENTS,
+        },
         Goal.GAPS: {Action.DOCUMENTS},
         Goal.EVALUATE: {Action.EVALUATE},
         Goal.PREPARE: {Action.DOCUMENTS, Action.EVALUATE, Action.INPUT, Action.PREPARE},
-        Goal.SIMULATE: set(Action) - {Action.DISCOVER},
+        Goal.SIMULATE: set(Action) - {Action.DISCOVER, Action.RANK},
         Goal.UNSUPPORTED: set(),
     }
     require(set(decision.plan) <= allowed_plan[goal] | {Action.STOP, Action.FINISH})
@@ -84,7 +105,7 @@ def route(s: State, decision: Route) -> dict[str, Any]:
     categories = s["categories"]
     if action == Action.EVALUATE:
         remaining = [
-            item for item in s["discovered"] if item not in s["assessments"] or goal != Goal.FIND
+            item for item in s["discovered"] if item not in s["assessments"] or item == s["target"]
         ]
         batch = decision.candidates or remaining[: s["limits"]["parallelism"]]
         require(batch and len(batch) == len(set(batch)) and set(batch) <= set(remaining))

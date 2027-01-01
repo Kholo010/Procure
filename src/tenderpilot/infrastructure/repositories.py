@@ -20,6 +20,7 @@ TABLES: dict[type[m.Record], str] = {
     m.ApprovalRequest: "approval_requests",
     m.AgentExecution: "agent_executions",
     m.AgentEvent: "agent_events",
+    m.InvocationMetrics: "invocation_metrics",
     m.SubmissionRecord: "submission_records",
     m.InboxEvent: "response_inbox",
     m.Notification: "notifications",
@@ -71,6 +72,7 @@ class PostgresRepository:
             (
                 m.ApplicationVersion,
                 m.AgentEvent,
+                m.InvocationMetrics,
                 m.SubmissionRecord,
                 m.TenderResponse,
                 m.ApprovalRequest,

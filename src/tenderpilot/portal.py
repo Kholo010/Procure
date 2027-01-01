@@ -1,7 +1,6 @@
 """Company-scoped read models and explicit UI commands. No UI framework imports."""
 
 import hmac
-import re
 from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -25,6 +24,7 @@ from tenderpilot.agents import operations as ops
 from tenderpilot.agents.contracts import Limits
 from tenderpilot.agents.workflows import Reply, Workflows
 from tenderpilot.application.documents import expiry
+from tenderpilot.application.objectives import relevance
 from tenderpilot.demo import DemoReasoning
 from tenderpilot.domain import models as m
 from tenderpilot.infrastructure.database import DatabaseSettings, connect
@@ -83,22 +83,6 @@ class Opportunity:
     eligibility: str
     mandatory: str
     requirements: list[tuple[m.TenderRequirement, str, str]]
-
-
-def relevance(profile: m.BusinessProfile | None, tender: m.TenderOpportunity) -> int | None:
-    if not profile or not tender.industry:
-        return None
-    industries = [profile.capability.industry, *profile.preferences.industries]
-    industry = any(name.casefold() == tender.industry.casefold() for name in industries)
-    province = (
-        tender.province in profile.preferences.provinces or tender.province == profile.province
-    )
-    terms = set(re.findall(r"\w+", " ".join(profile.capability.services).lower()))
-    return (
-        60 * industry
-        + 25 * province
-        + 15 * bool(terms.intersection(re.findall(r"\w+", tender.title.lower())))
-    )
 
 
 def catalogue() -> list[Opportunity]:
@@ -294,22 +278,6 @@ def engine(actor: UUID | None = None) -> Generator[Workflows]:
 def start(
     objective: str, request_id: UUID, target: UUID | None = None, *, simulate: bool = False
 ) -> dict[str, Any]:
-    text = objective.lower()
-    if not target and any(word in text for word in ("prepare", "draft", "evaluate", "simulate")):
-        options = _catalogue(include_applied="highest" not in text)
-        selected = next((item for item in options if item.tender.reference.lower() in text), None)
-        if "highest" in text:
-            selected = next(
-                (
-                    item
-                    for item in options
-                    if item.eligibility == "Eligible" and item.score is not None
-                ),
-                None,
-            )
-        if not selected:
-            raise LookupError
-        target = selected.tender.id
     with engine() as api:
         return api.start(
             objective,

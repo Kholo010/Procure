@@ -371,3 +371,38 @@ def test_opportunity_bookmarks(dashboard: AppTest, monkeypatch: pytest.MonkeyPat
     portal.set_saved(tender.id, saved=False)
     assert not portal.saved_opportunities()
     assert not portal.overview().runs
+
+
+def test_compound_dashboard(dashboard: AppTest, monkeypatch: pytest.MonkeyPatch) -> None:
+    token = uuid4().hex
+    monkeypatch.setenv("REVIEWER_TOKEN", token)
+    items = {i.tender.reference: i.tender for i in portal.catalogue()}
+    portal.start("Prepare DEMO-01", uuid4())
+    objective = (
+        "Find passenger transport tenders in Gauteng and Limpopo that my business "
+        "qualifies for. Evaluate the requirements and prepare an application for the most "
+        "suitable opportunity."
+    )
+    dashboard.text_input[0].input(objective)
+    dashboard.button[4].click().run()
+    dashboard.run()
+    assert not dashboard.exception
+    assert not dashboard.error
+    assert any("Selected DEMO-04" in t.value for t in dashboard.text)
+    data = portal.overview()
+    assert len(data.applications) == 2
+    view = portal.inspect(data.runs[0])
+    target = str(items["DEMO-04"].id)
+    assert view.state["discovered"] == [target]
+    assert view.state["selected"] == [target]
+    assert view.state["completed"] == ["discover", "evaluate", "rank", "prepare"]
+    assert view.state["prompt"]["reason"] == "application_review"
+    dashboard.switch_page("pages/Activity.py").run()
+    assert not dashboard.exception
+    assert any("discover → evaluate → rank → prepare → review" in t.value for t in dashboard.text)
+    finished = portal.respond(view, "approve", token)
+    assert finished["status"] == "completed"
+    assert finished["submissions"] == []
+    no_match = portal.start(objective, uuid4())
+    assert not no_match["drafts"]
+    assert "No draft created" in no_match["selection_reason"]

@@ -467,3 +467,18 @@ class Notification(CompanyRecord):
     response_id: UUID
     reviewed_by: UUID | None = None
     reviewed_at: AwareDatetime | None = None
+
+
+class InvocationMetrics(CompanyRecord):
+    """One best-effort counter snapshot per graph invocation or continuation."""
+
+    execution_id: UUID
+    retries: NonNegativeInt = 0
+    recovered: NonNegativeInt = 0
+    unrecovered: NonNegativeInt = 0
+    duplicates_prevented: NonNegativeInt = 0
+    llm_calls: NonNegativeInt = 0
+    missing_usage: NonNegativeInt = 0
+    input_tokens: NonNegativeInt = 0
+    output_tokens: NonNegativeInt = 0
+    estimated_usd: Decimal | None = Field(default=None, ge=0)

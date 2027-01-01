@@ -18,6 +18,7 @@ TREND = "M2 18l7-7 4 4 8-11m-7 0h7v7"
 TICK = "M5 12l5 5 9-10"
 TOOLS = {
     "discover": "Discovery tool",
+    "rank": "Opportunity ranking",
     "documents": "Document inventory",
     "prepare": "Document agent",
     "evaluate": "Evaluation agent",
@@ -120,6 +121,19 @@ def timeline(events: list[m.AgentEvent], recommendation: str, view: portal.Snaps
         <div><i>{ui.icon(TICK)}</i><span>{escape(recommendation)}</span></div></section>""")
 
 
+def show_plan(view: portal.Snapshot) -> None:
+    state = view.state
+    plan = state.get("execution_plan") or state.get("plan") or ["No active plan"]
+    st.text("Plan  ·  " + " → ".join(plan))
+    query = state.get("constraints", {})
+    if query.get("provinces"):
+        st.text("Provinces · " + ", ".join(query["provinces"]))
+    if query.get("industry"):
+        st.text("Industry · " + query["industry"])
+    if state.get("selection_reason"):
+        st.text(state["selection_reason"])
+
+
 def details(view: portal.Snapshot, run: m.AgentExecution) -> None:
     state = view.state
     st.text(f"Workflow {run.thread_id}")
@@ -131,7 +145,7 @@ def details(view: portal.Snapshot, run: m.AgentExecution) -> None:
             "Simulated response follow-up" if state.get("event_id") else "No saved objective",
         )
     )
-    st.text("Plan  ·  " + " → ".join(state.get("plan", []) or ["No active plan"]))
+    show_plan(view)
     st.text("Completed  ·  " + " → ".join(state.get("completed", []) or ["No recorded steps"]))
     st.text(f"Checkpoint {view.checkpoint}")
     if view.timestamp:
@@ -246,7 +260,9 @@ def activity() -> None:
         f"{ui.stamp(run.created_at)} SAST</div>"
     )
     metrics(portal.activity_counts(run, view, events))
-    recommendation = " ".join(view.state.get("next_steps", []))
+    recommendation = view.state.get("selection_reason") or " ".join(
+        view.state.get("next_steps", [])
+    )
     if not recommendation:
         recommendation = (
             "Review the outstanding items in View Details before resuming."
