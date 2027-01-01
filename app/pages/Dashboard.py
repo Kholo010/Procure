@@ -60,7 +60,15 @@ def recent_result(data: portal.Summary, items: list[portal.Opportunity]) -> None
             state = portal.inspect(run).state
             with st.container(border=True):
                 st.text(f"Latest request · {run.status.value}")
-                if state.get("selected"):
+                if state.get("selection_reason") and state.get("target"):
+                    st.text(state["selection_reason"])
+                    if state.get("drafts"):
+                        st.page_link(
+                            "pages/2_Applications.py",
+                            label="Review application",
+                            icon=":material/description:",
+                        )
+                elif state.get("selected"):
                     for item in items:
                         if str(item.tender.id) in state["selected"]:
                             st.text(f"{item.tender.reference} · {item.tender.title}")

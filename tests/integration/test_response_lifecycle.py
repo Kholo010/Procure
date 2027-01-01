@@ -134,3 +134,8 @@ def test_response_lifecycle(
         repo = PostgresRepository(db, owner)
         assert len(repo.find(m.SubmissionRecord)) == 1
         assert len(repo.find(m.Notification)) == len(keys) + 1
+        counters = repo.find(m.InvocationMetrics)
+        assert {row.follow_up_id for _, row, _ in items} <= {
+            sample.execution_id for sample in counters
+        }
+        assert UUID(submitted["workflow_id"]) in {sample.execution_id for sample in counters}

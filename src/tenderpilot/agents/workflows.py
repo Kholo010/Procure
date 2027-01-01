@@ -1,3 +1,4 @@
+import re
 from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from enum import StrEnum
@@ -16,7 +17,9 @@ from tenderpilot.agents.graph import Sessions, build_graph
 from tenderpilot.agents.operations import PolicyError, require, require_available
 from tenderpilot.agents.submission import TenderSubmissionService
 from tenderpilot.application.discovery import Refresh
+from tenderpilot.application.objectives import interpret
 from tenderpilot.domain import models as m
+from tenderpilot.telemetry import event, invocation
 
 MAX_OBJECTIVE = 2000
 
@@ -58,7 +61,15 @@ class Workflows:
     ) -> None:
         self.owner = business_id
         self.sessions = sessions
-        self.graph = build_graph(sessions, brain, saver, authorize, source, submitter=submitter)
+        self.graph = build_graph(
+            sessions,
+            brain,
+            saver,
+            authorize,
+            source,
+            submitter=submitter,
+            tender_lock=self.tender_lock,
+        )
         self.lock = lock
         self.authorize = authorize
 
@@ -84,8 +95,24 @@ class Workflows:
     ) -> dict[str, Any]:
         demos = [Scenario(item).value for item in scenarios]
         key = workflow_id or uuid4()
-        target = str(tender_id) if tender_id else ""
         require(isinstance(allow_simulation, bool) and 0 < len(objective.strip()) <= MAX_OBJECTIVE)
+        if not tender_id:
+            with self.sessions() as repo:
+                references = [
+                    t.id
+                    for t in repo.find(m.TenderOpportunity)
+                    if re.search(
+                        rf"(?<![\w-]){re.escape(t.reference)}(?![\w-])",
+                        objective,
+                        re.IGNORECASE,
+                    )
+                ]
+            if len(references) > 1:
+                raise LookupError
+            tender_id = next(iter(references), None)
+        target = str(tender_id) if tender_id else ""
+        query = interpret(objective, targeted=bool(target))
+        goal = "ranked_draft" if query.ranked_draft else "find" if query.search else ""
         with self.lock(key), self.tender_lock(target), tracing_context(enabled=False):
             with self.sessions() as repo:
                 require(repo.get(m.BusinessProfile, self.owner))
@@ -108,14 +135,19 @@ class Workflows:
                 objective=objective,
                 target=target,
                 discovered=[target] if target else [],
-                simulate=allow_simulation,
+                simulate=allow_simulation and not query.ranked_draft,
                 limits=(limits or Limits()).model_dump(),
                 scenarios=demos,
                 reviewed="",
                 recheck=False,
                 blockers=[],
                 task="start",
-                goal="",
+                goal=goal,
+                constraints=query.model_dump(mode="json"),
+                execution_plan=["discover", "evaluate", "rank", "prepare", "review"]
+                if query.ranked_draft
+                else [],
+                selection_reason="",
                 status="running",
                 steps=0,
                 plan=[],
@@ -137,7 +169,8 @@ class Workflows:
                 errors=[],
                 retries={},
             )
-            result = self.graph.invoke(initial, self.config(key), durability="sync")
+            with invocation(self.sessions, self.owner, key):
+                result = self.graph.invoke(initial, self.config(key), durability="sync")
             if Scenario.RESTART in demos and result.get("__interrupt__"):
                 raise DemoRestartError(key)
             return result
@@ -168,10 +201,18 @@ class Workflows:
                 and state["business_id"] == str(self.owner)
                 and state["workflow_id"] == str(workflow_id)
             )
+            # First ranked preparation acquires its lock inside the worker after selection.
+            target = state["target"]
+            if state["goal"] == "ranked_draft" and not state.get("application_version"):
+                target = ""
             if reply is None:
                 if snapshot.interrupts or not snapshot.next:
                     return {**state, "__interrupt__": snapshot.interrupts}
-                with self.tender_lock(state["target"]):
+                with (
+                    self.tender_lock(target),
+                    invocation(self.sessions, self.owner, workflow_id),
+                ):
+                    event("resume")
                     return self.graph.invoke(None, config, durability="sync")
             require(state.get("prompt") and actor and self.authorize(self.owner, actor))
             require(
@@ -180,7 +221,11 @@ class Workflows:
             response = {**reply.model_dump(mode="json"), "actor": str(actor)}
             with self.sessions() as repo:
                 human.validate_reply(repo, state, response)
-            with self.tender_lock(state["target"]):
+            with (
+                self.tender_lock(target),
+                invocation(self.sessions, self.owner, workflow_id),
+            ):
+                event("resume")
                 return self.graph.invoke(
                     Command(resume={reply.interrupt_id: response}), config, durability="sync"
                 )

@@ -11,6 +11,7 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pydantic import Field, model_validator
 
 from tenderpilot.domain.models import Category, Processing, SupportingDocument, Value, now
+from tenderpilot.telemetry import span
 
 MAX_TEXT = 500_000
 MAX_CHUNKS = 2000
@@ -254,6 +255,7 @@ class Library:
         updated, chunks = self.process(doc, raw)
         return self.store.replace(updated, chunks)
 
+    @span("retrieval", "retriever")
     def search(self, query: str, limit: int = 5) -> list[Citation]:
         if not query.strip() or len(query) > MAX_QUERY or not 1 <= limit <= MAX_RESULTS:
             raise DocumentRequestError

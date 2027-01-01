@@ -15,6 +15,7 @@ from tenderpilot.application.repositories import WorkflowRecords
 from tenderpilot.infrastructure.database import DatabaseSettings, connect
 from tenderpilot.infrastructure.document_store import PgDocuments
 from tenderpilot.infrastructure.repositories import PostgresRepository
+from tenderpilot.telemetry import span
 
 
 @contextmanager
@@ -34,6 +35,7 @@ def checkpointer(settings: DatabaseSettings) -> Generator[PostgresSaver]:
 class PreparationRepository(PostgresRepository):
     embeddings: Embeddings | None = None
 
+    @span("retrieval", "retriever")
     def retrieve(self, query: str, document_ids: set[UUID]) -> list[Citation]:
         if self.embeddings is None or not document_ids:
             return []

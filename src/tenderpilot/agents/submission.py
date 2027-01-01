@@ -8,6 +8,7 @@ from tenderpilot.agents import operations as ops
 from tenderpilot.agents.contracts import State
 from tenderpilot.application.repositories import WorkflowRecords
 from tenderpilot.domain import models as m
+from tenderpilot.telemetry import event
 
 type Sessions = Callable[[], AbstractContextManager[WorkflowRecords]]
 
@@ -72,6 +73,7 @@ class SimulatedTenderSubmissionService:
                     and operation.digest == expected.digest
                 )
                 if found := reconcile(repo, operation, state):
+                    event("duplicate_prevented")
                     return found
             else:
                 repo.add(expected)

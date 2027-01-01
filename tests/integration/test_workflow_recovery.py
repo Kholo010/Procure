@@ -5,8 +5,9 @@ from unittest.mock import Mock
 from uuid import UUID, uuid4
 
 import pytest
+from psycopg import Connection
 
-from tenderpilot import discover
+from tenderpilot import discover, metrics
 from tenderpilot.agents.contracts import Route
 from tenderpilot.agents.operations import PolicyError
 from tenderpilot.agents.workflows import DemoRestartError, Reply, Scenario
@@ -16,7 +17,11 @@ from tenderpilot.domain import models as m
 from tenderpilot.infrastructure.database import DatabaseSettings, connect
 from tenderpilot.infrastructure.migrate import migrate
 from tenderpilot.infrastructure.repositories import PostgresRepository
-from tenderpilot.infrastructure.workflows import checkpointer, postgres_workflows
+from tenderpilot.infrastructure.workflows import (
+    PreparationRepository,
+    checkpointer,
+    postgres_workflows,
+)
 
 pytestmark = [
     pytest.mark.integration,
@@ -43,7 +48,7 @@ def setup_database(
 
 
 @pytest.mark.parametrize("fault", ["lost_ack", "crash"])
-def test_postgres_resume(  # noqa: PLR0913, PLR0917
+def test_postgres_resume(  # noqa: PLR0913, PLR0917, PLR0915
     fault: str,
     monkeypatch: pytest.MonkeyPatch,
     transport: m.BusinessProfile,
@@ -131,6 +136,20 @@ def test_postgres_resume(  # noqa: PLR0913, PLR0917
             row.action for row in events
         }
         assert all(row.workflow_id == thread for row in events)
+        check_metrics(db, transport.id, fault)
+
+
+def check_metrics(db: Connection, owner: UUID, fault: str) -> None:
+    counters = metrics.report(PreparationRepository(db, owner))
+    assert counters.recorded_invocations >= 3
+    assert counters.duplicates_prevented >= 1
+    assert counters.human_escalation_rate == 1
+    assert counters.workflow_completion_rate == 1
+    assert counters.tool_success_rate == 1
+    assert counters.average_completed_seconds
+    assert metrics.report(PreparationRepository(db, uuid4())).workflows == 0
+    if fault == "lost_ack":
+        assert counters.recovered == 1
 
 
 class ProcessStopped(BaseException):

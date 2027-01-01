@@ -225,3 +225,31 @@ def test_failed_pdf_text_uses_ocr(fleet_pdf: bytes, monkeypatch: pytest.MonkeyPa
     assert used
     assert pages
     assert all(text == "Recovered page" for text in pages)
+
+
+def test_tool_and_retrieval_payloads(
+    monkeypatch: pytest.MonkeyPatch, library: Library, store: Mock
+) -> None:
+    client = Mock()
+    monkeypatch.setattr("tenderpilot.telemetry.Client", client)
+    monkeypatch.setenv("LANGSMITH_TRACING", "true")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "synthetic")
+    store.search.return_value = [
+        Citation(
+            document_id=uuid4(),
+            filename="private.pdf",
+            revision=1,
+            page=1,
+            chunk=0,
+            untrusted_excerpt="sensitive amount R123",
+            similarity=1,
+            extracted_expiry=None,
+        )
+    ]
+    tools = {item.name: item for item in document_tools(library)}
+    results = tools["search_business_documents"].invoke({"query": "secret request"})
+    assert results[0]["filename"] == "private.pdf"
+    calls = client.return_value.create_run.call_args_list
+    assert [c.kwargs["run_type"] for c in calls] == ["tool", "retriever"]
+    for value in ("private.pdf", "secret request", "sensitive amount", "R123"):
+        assert value not in str(calls)

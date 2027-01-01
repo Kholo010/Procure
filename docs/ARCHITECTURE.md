@@ -70,8 +70,8 @@ workflow. Shared deployments require user authentication and membership controls
 - Migration 008 adds optional tender industry metadata. Relevance gives 60 points
   for matching business or preferred industry, 25 for home or preferred province
   and 15 for shared service and title terms. Missing industry or profile leaves
-  a tender unscored. Ties favour earlier closing. The highest-ranked preparation
-  prompt selects the first eligible scored tender. Scores never grant eligibility.
+  a tender unscored. Ties favour earlier closing. The ranked preparation workflow uses this
+  score when the evaluator supplies no relevance score. Scores never grant eligibility.
 - Pending approvals count outstanding review and submission gates on interrupted
   threads. Submitted counts simulated receipts. Recent activity uses persisted
   event summaries, durations and retry metadata.
@@ -235,7 +235,7 @@ schemas. The supervisor sees the objective, current plan, progress, resource lim
 results and allowed actions. Evaluation sees just the objective, capability fields, tender
 title, province and requirement descriptions. Preparation and critique see requirement descriptions, selected evidence,
 attachment references, prior responses and corrective feedback. These requests can disclose business information
-to the configured provider. Use fictional data. Tracing is disabled during graph calls.
+to the configured provider. Use fictional data. Automatic framework tracing is disabled during graph calls.
 
 ### Implemented graph
 
@@ -248,6 +248,8 @@ flowchart TD
     subgraph E[Parallel evaluation subgraphs]
         W[Assess evidence and capability fit] --> L[Apply shortlist policy]
     end
+    S -->|all ranked candidates evaluated| K[Rank eligible matches]
+    K -->|one target or no match| J
     S -->|prepare| P[Draft and review subgraph]
     S -->|input, approval or decision failure| R[Persist human request]
     R --> H[Human interrupt]
@@ -290,6 +292,39 @@ rejected, superseded and review-only records. A shortlist can include a potentia
 pending evidence review. Confirmed mandatory ineligibility and closed tenders cannot
 advance. The workflow reads persisted requirement assessments and never promotes a
 model judgment or document upload to verified status.
+
+### Compound objectives
+
+The portal passes the objective to Workflows. A supplied target or a single exact
+catalogue reference supports direct evaluation and preparation. More than one
+reference requires clarification. For compound requests, application/objectives.py
+captures a structured search scope before the first supervisor turn. The checkpoint
+stores that scope and the overall execution plan alongside the supervisor's remaining
+plan. The offline and live supervisors share the same policy. Ranked drafting must
+be authorised by the interpreted objective and cannot enter submission or monitoring.
+
+1. Discovery filters open, unapplied notices before limiting the batch. Named
+   provinces are alternatives. Missing province metadata cannot satisfy a province
+   filter. The parser recognises South African province names, explicit day windows,
+   qualification phrases and a limited industry vocabulary. Passenger transport
+   requires passenger or service context such as staff, learners or shuttles.
+2. LangGraph evaluates matching IDs in parallel batches. Ranking stays unavailable
+   while any discovered ID lacks an assessment. Discovery reserves calls for ranking
+   and drafting. The selection summary reports the assessed and matching counts.
+3. The ranking node excludes unsuitable, unverified, ineligible, changed and already
+   occupied opportunities. It orders the remaining rows by descending relevance,
+   then closing time, reference and ID. A missing model score uses the dashboard
+   relevance calculation. Unscored rows sort last. The winning ID becomes the
+   checkpointed application target. No winner means a reason and a safe finish.
+4. The worker takes the same per-tender lock used for explicit preparation and
+   checks current eligibility again before the first draft. Subsequent revisions
+   stay bound to that target. Human review ends the drafting request. A separate
+   authorised simulation workflow remains necessary for any simulated submission.
+
+The scope is the current filtered catalogue and configured evaluation budget. The
+workflow cannot guarantee coverage of notices outside the provider window. Compound
+intent recognition uses explicit English patterns. Unsupported paraphrases and
+geographic exclusions can require a more specific prompt.
 
 ### Discovery and evaluation
 
@@ -354,7 +389,7 @@ The attachment reader accepts only the public HTTPS www.etenders.gov.za home/Dow
 route with a constrained blob identifier for PDF, DOCX or TXT. It rebuilds the query,
 validates the file and reads at most eight pages of 4,000 characters each into the tool.
 Extraction and evaluation accept an optional attachment index. Missing text requires
-manual inspection. Keep tracing disabled and discard raw tool outputs after use.
+manual inspection. Keep raw tracing disabled and discard raw tool outputs after use.
 
 The worker supplies selected profile fields, current document categories, reviewed
 evidence IDs and up to five filtered retrieval excerpts when embeddings are enabled.
@@ -704,7 +739,7 @@ relationships. Processing an inbox item does not clear its human review.
 ### Classification and authority
 
 Only the six exact synthetic templates bypass semantic classification. The optional
-ChatResponseClassifier uses structured LangChain output with tracing disabled. Its
+ChatResponseClassifier uses structured LangChain output with raw tracing disabled. Its
 summary, dates, deadlines and requested actions must be literal excerpts. This checks
 provenance. A reviewer still needs to verify meaning. Suspected injection, invalid output, unavailable
 models and ambiguous interpretations route to manual review. Recommendations come
@@ -722,6 +757,65 @@ messages and document contents. Error classifications and retry counts are check
 The offline suite uses synthetic records, a synchronization barrier for parallelism and
 alternative supervisor choices. Integration tests recreate the graph against PostgreSQL
 after a human pause and a simulated process stop.
+
+#### Trace boundary
+
+```mermaid
+flowchart LR
+    G[Graph invocation or continuation] --> S[Supervisor and worker spans]
+    S --> T[Tool and retrieval spans]
+    S --> M[Structured chat usage callback]
+    S --> H[Interrupt, retry and reconciliation markers]
+    T --> B[Per-invocation counters and timings]
+    M --> B
+    H --> B
+    B --> P[(Scoped invocation_metrics)]
+    B -->|Explicit enablement and key| L[LangSmith allowlisted runs]
+    P --> R[Local metrics report]
+    A[(Agent executions and events)] --> R
+```
+
+The supervisor workflow and response graph open a fresh trace on each invocation.
+Inspecting a paused thread creates no new invocation. A context variable links children
+to their parent through LangGraph fan-out. Independent workers append their own spans.
+The common tool wrapper disables ambient tracing before parsing tool input. Retrieval
+and structured chat calls use the same boundary. Export occurs after execution.
+
+Only fixed operation names, run kinds, newly generated trace IDs, parent links,
+timestamps, a generic failure marker and numeric input/output counts cross the SDK
+boundary. Unknown operation names collapse to a generic tool label. The SDK receives
+empty inputs and outputs, with runtime environment collection disabled. Provider
+credentials authenticate the client only. Keep the project name non-sensitive.
+The remote trace ID changes on resumption. Correlation across restarts stays local.
+The implementation uses the [LangSmith masking controls](https://docs.langchain.com/langsmith/mask-inputs-outputs)
+and [LangChain usage callback](https://reference.langchain.com/python/langchain-core/callbacks/usage/UsageMetadataCallbackHandler).
+
+#### Metric definitions
+
+Migration 011 adds an append-only repository record linked to its business and
+execution by composite foreign key. A separate transaction writes a snapshot after
+each invocation. Telemetry errors produce fixed warnings and do not retry business
+actions. A hard process exit or failed counter write can lose observations. Counts
+cover recorded attempts, including genuine re-execution after a crash. Consult the
+submission ledger for authoritative receipts. Remote export is best effort.
+
+| Measure | Population and calculation |
+| --- | --- |
+| Completion | Completed executions divided by all scoped executions, including active runs and response follow-ups |
+| Average completed seconds | Mean elapsed time from execution creation to final update including human wait |
+| Logical tool success | Successful terminal tool events divided by all recorded tool events. Internal retries count separately |
+| Human escalation | Distinct interrupted executions divided by all executions, including subsequently resumed runs |
+| Error recovery | Supervisor or worker invocations that continued after errors divided by all invocations with handled errors. Multiple attempts in a single step count as one incident |
+| Retries | Actual graph supervisor and worker attempts after the first |
+| Duplicate prevention | Existing validated simulated receipts reused on another submission attempt |
+| Token usage | Sum of provider-reported chat input and output tokens. Missing usage is counted separately |
+| Cost | Per-call token totals multiplied by configured exact model prices per million. Missing usage, absent pricing or cache reads leave aggregate cost unknown |
+
+No model price is inferred. Embeddings, infrastructure costs, external provider retries
+and standalone tools outside a graph are outside the local cost report. The report
+uses a repeatable-read database snapshot. Event-based rates include older records.
+Invocation-based counters have no historical backfill. The [evaluation report](EVALUATION.md)
+describes offline labels, measured results and separate live checks.
 
 ## Setup references
 

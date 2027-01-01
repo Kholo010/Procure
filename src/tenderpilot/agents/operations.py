@@ -1,14 +1,13 @@
 import json
 from collections.abc import Callable
-from datetime import timedelta
 from hashlib import sha256
 from typing import Any, NamedTuple
 from uuid import UUID, uuid5
 
-from langchain_core.tools import tool
-
 from tenderpilot.agents.contracts import State
+from tenderpilot.agents.safe_tool import SafeTool
 from tenderpilot.application.documents import expiry
+from tenderpilot.application.objectives import SearchConstraints
 from tenderpilot.application.repositories import WorkflowRecords
 from tenderpilot.domain import models as m
 
@@ -51,31 +50,26 @@ def require_available(repo: WorkflowRecords, tender_id: UUID) -> None:
         raise ExistingApplicationError
 
 
-def discover(repo: WorkflowRecords, objective: str = "") -> list[str]:
-    @tool
+def discover(repo: WorkflowRecords, constraints: SearchConstraints | None = None) -> list[str]:
+    @SafeTool.from_function
     def search_tenders() -> list[str]:
         """List open opportunities in the current business catalogue."""
         tenders = repo.find(m.TenderOpportunity, status=m.OpportunityStatus.OPEN)
         occupied = occupied_tenders(repo)
-        text = objective.casefold()
         now = m.now()
         return [
             str(t.id)
             for t in sorted(tenders, key=lambda row: row.closes_at)
             if t.id not in occupied
             and t.closes_at > now
-            and ("30 days" not in text or t.closes_at <= now + timedelta(days=30))
-            and (
-                "transport" not in text
-                or "transport" in f"{t.title} {t.industry} {t.description}".casefold()
-            )
+            and (not constraints or constraints.matches(t, now))
         ]
 
     return search_tenders.invoke({})
 
 
 def inventory(repo: WorkflowRecords, categories: list[str]) -> list[str]:
-    @tool
+    @SafeTool.from_function
     def missing_categories(required: list[m.Category]) -> list[str]:
         """Compare the requested inventory against current, readable evidence."""
         available = {

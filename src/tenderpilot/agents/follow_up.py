@@ -16,6 +16,8 @@ from tenderpilot.agents.operations import require
 from tenderpilot.agents.submission import Sessions
 from tenderpilot.application.responses import ADVICE, TEMPLATES, ResponseClassifier, interpret
 from tenderpilot.domain import models as m
+from tenderpilot.telemetry import event as trace_event
+from tenderpilot.telemetry import invocation, span
 
 
 class FollowUpState(TypedDict, total=False):
@@ -54,6 +56,7 @@ class FollowUps:
         graph.add_edge("review", END)
         self.graph = graph.compile(checkpointer=saver)
 
+    @span("classify")
     def classify(self, state: FollowUpState) -> FollowUpState:
         event_id = UUID(state["event_id"])
         thread = UUID(state["workflow_id"])
@@ -118,6 +121,8 @@ class FollowUps:
                         result_status="waiting" if review else "completed",
                     )
                 )
+            if existing.review_required:
+                trace_event("interrupt")
             return FollowUpState(
                 response_id=str(key),
                 notification_id=str(notification),
@@ -182,12 +187,15 @@ class FollowUps:
                     and interrupt_id
                     and snapshot.interrupts[0].id == interrupt_id
                 )
-                return self.graph.invoke(
-                    Command(resume={str(interrupt_id): str(actor)}), config, durability="sync"
-                )
+                with invocation(self.sessions, self.owner, thread, follow_up=True):
+                    trace_event("resume")
+                    return self.graph.invoke(
+                        Command(resume={str(interrupt_id): str(actor)}), config, durability="sync"
+                    )
             if snapshot.values and (snapshot.interrupts or not snapshot.next):
                 return {**snapshot.values, "__interrupt__": snapshot.interrupts}
             initial = (
                 None if snapshot.values else {"event_id": str(event_id), "workflow_id": str(thread)}
             )
-            return self.graph.invoke(initial, config, durability="sync")
+            with invocation(self.sessions, self.owner, thread, follow_up=True):
+                return self.graph.invoke(initial, config, durability="sync")

@@ -21,6 +21,7 @@ from tenderpilot.agents.operations import (
 from tenderpilot.application.repositories import WorkflowRecords
 from tenderpilot.application.word import Contents, render
 from tenderpilot.domain import models as m
+from tenderpilot.telemetry import span
 
 
 class Cycle(TypedDict):
@@ -96,6 +97,7 @@ class Optimizer:
         self.report: list[m.ValidationItem] = []
         self.ready = False
 
+    @span("draft")
     def generate(self, state: Cycle) -> dict[str, Any]:
         context = {
             "title": self.facts.tender.title,
@@ -125,6 +127,7 @@ class Optimizer:
             self.gaps[key] = gaps
         return {"iteration": state["iteration"] + 1}
 
+    @span("critique")
     def evaluate(self, state: Cycle) -> dict[str, Any]:
         review = Review.model_validate(
             self.brain.review(

@@ -1,0 +1,41 @@
+name: TenderPilot CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      LANGSMITH_TRACING: "false"
+      LANGCHAIN_TRACING_V2: "false"
+      ENABLE_EMBEDDINGS: "false"
+      TENDER_SOURCE: catalogue
+      DB_HOST: 127.0.0.1
+      DB_PORT: "55438"
+      COMPOSE_PROJECT_NAME: tenderpilot-ci
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          version: "0.13.9"
+      - run: uv sync --locked --python 3.12
+      - run: uv run --locked ruff format --check .
+      - run: uv run --locked ruff check .
+      - run: uv run --locked ty check
+      - name: Create temporary database credentials
+        run: |
+          echo "DB_PASSWORD=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          echo "POSTGRES_PASSWORD=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+      - run: docker compose up -d --wait --wait-timeout 120
+      - run: uv run --locked python -m tenderpilot.infrastructure.migrate
+      - name: Unit, integration, lifecycle and evaluation tests
+        env:
+          RUN_DB_TESTS: "1"
+        run: uv run --locked pytest -q -rs --tb=short
+      - name: Print labelled evaluation results
+        run: uv run --locked pytest tests/evaluations -q -s --no-cov
+      - if: always() && env.DB_PASSWORD != ''
+        run: docker compose down -v

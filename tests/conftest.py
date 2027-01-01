@@ -185,3 +185,11 @@ def evidence_rows(tender: m.TenderOpportunity) -> list[m.CompanyRecord]:
         status=m.Eligibility.ELIGIBLE,
     )
     return [requirement, doc, assessment]
+
+
+@pytest.fixture(autouse=True)
+def offline_telemetry(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LANGSMITH_TRACING", "false")
+    monkeypatch.setenv("LANGCHAIN_TRACING_V2", "false")
+    monkeypatch.setenv("LANGSMITH_API_KEY", "")
+    monkeypatch.setenv("LLM_PRICES", "{}")

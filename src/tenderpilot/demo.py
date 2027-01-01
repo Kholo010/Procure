@@ -42,6 +42,7 @@ class DemoReasoning:
                 for a in (
                     "discover",
                     "evaluate",
+                    "rank",
                     "prepare",
                     "input",
                     "approval",
@@ -54,15 +55,20 @@ class DemoReasoning:
             ),
             "stop",
         )
+        plan = [action]
+        if goal == "ranked_draft" and action in {"discover", "evaluate", "rank"}:
+            stages = ["discover", "evaluate", "rank", "prepare"]
+            plan = stages[stages.index(action) :]
         return Route.model_validate(
             {
                 "goal": goal,
                 "action": action,
-                "plan": [action],
+                "plan": plan,
                 "categories": [],
                 "summary": {
                     "discover": "search catalogue",
                     "evaluate": "review opportunities",
+                    "rank": "rank eligible tenders",
                     "prepare": "assemble draft",
                     "input": "request input",
                     "approval": "request approval",

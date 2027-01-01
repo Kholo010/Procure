@@ -6,6 +6,7 @@ from uuid import UUID
 from tenderpilot.agents import operations as ops
 from tenderpilot.agents.contracts import Assessment, Evaluation, Reasoning, State
 from tenderpilot.application.documents import INJECTION, expiry
+from tenderpilot.application.objectives import SearchConstraints, relevance
 from tenderpilot.application.repositories import WorkflowRecords
 from tenderpilot.domain import models as m
 
@@ -214,3 +215,54 @@ def evaluate(
         blockers=blockers,
         summary=f"{reason} Capability fit: {analysis.fit}.",
     )
+
+
+def still_eligible(repo: WorkflowRecords, state: State, key: str) -> bool:
+    company = ops.profile(repo, state)
+    facts = ops.evidence(repo, key)
+    now = m.now()
+    constraints = SearchConstraints.model_validate(state["constraints"])
+    return (
+        facts.tender.status == m.OpportunityStatus.OPEN
+        and facts.tender.closes_at > now
+        and constraints.matches(facts.tender, now)
+        and not facts.disqualified
+        and not outstanding(repo, company, facts)
+        and not company.unverified_fields
+        and f"notice/{key}/v{facts.tender.version}" in state["assessments"][key]["citations"]
+    )
+
+
+def rank(repo: WorkflowRecords, state: State) -> dict[str, Any]:
+    company = ops.profile(repo, state)
+    occupied = ops.occupied_tenders(repo)
+    ranked = []
+    for key in state["discovered"]:
+        assessment = state["assessments"][key]
+        if (
+            assessment["eligibility"] != "eligible"
+            or assessment["fit"] != "suitable"
+            or UUID(key) in occupied
+            or not still_eligible(repo, state, key)
+        ):
+            continue
+        tender = repo.get(m.TenderOpportunity, UUID(key))
+        if tender:
+            score = assessment["relevance"]
+            if score is None:
+                score = relevance(company, tender)
+            ranked.append(
+                (-(score if score is not None else -1), tender.closes_at, tender.reference, key)
+            )
+    count = len(state["discovered"])
+    scope = f"Evaluated {count} of {state['candidate_count']} matching opportunities."
+    if not ranked:
+        reason = f"{scope} No eligible, suitable tender was available. No draft created."
+        return {"selected": [], "target": "", "selection_reason": reason, "next_steps": [reason]}
+    negative, _, reference, key = min(ranked)
+    score_label = f"{-negative}% relevance" if negative <= 0 else "unscored"
+    reason = (
+        f"{scope} Selected {reference} from {len(ranked)} eligible matches "
+        f"({score_label}). Mandatory evidence supported. Ties favour earlier closing dates."
+    )
+    return {"selected": [key], "target": key, "missing": [], "selection_reason": reason}
